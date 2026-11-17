@@ -3,6 +3,7 @@ package app.crimera.tools.newx
 import app.crimera.patches.newx.misc.bringbacktwitter.hasObjectAndIntParameterShape
 import app.crimera.patches.newx.misc.bringbacktwitter.isLaunchRevealRenderer
 import app.crimera.patches.newx.misc.bringbacktwitter.resolveLaunchRevealRenderer
+import app.crimera.patches.newx.misc.bringbacktwitter.isLaunchRevealFallbackShape
 import app.crimera.patches.newx.misc.dynamiccolor.isDefaultPaletteConstructorAdapter
 import app.crimera.patches.newx.misc.dynamiccolor.isMediaViewerButtonContent
 import app.crimera.patches.newx.misc.inlineactions.provesValueFromInstruction
@@ -155,6 +156,42 @@ class NewXResolverLinterTest {
         assertFalse(isLaunchRevealRenderer(invalidRenderer))
         assertTrue(hasObjectAndIntParameterShape(listOf("I", "Lfixture/Callback;"), "Lfixture/Callback;"))
         assertFalse(hasObjectAndIntParameterShape(listOf("I", "Lfixture/OtherCallback;"), "Lfixture/Callback;"))
+    }
+
+    @Test
+    fun `launch reveal renderer accepts the 12_41 trailing callback and rejects other shapes`() {
+        val view = "Landroid/view/View;"
+        val renderer =
+            ImmutableMethod(
+                "Lfixture/LaunchRevealRenderer;",
+                "render",
+                listOf(view, "I", "Lfixture/PerformanceCallback;").map { ImmutableMethodParameter(it, emptySet(), null) },
+                "V",
+                AccessFlags.PUBLIC.value or AccessFlags.STATIC.value,
+                emptySet<ImmutableAnnotation>(),
+                emptySet<HiddenApiRestriction>(),
+                MethodImplementationBuilder(5).apply {
+                    addInstruction("invoke-virtual {v2}, Landroid/view/SurfaceControl\$Builder;->build()Landroid/view/SurfaceControl;".toInstruction())
+                    addInstruction("invoke-interface {v0, v3}, Landroid/view/AttachedSurfaceControl;->buildReparentTransaction(Landroid/view/SurfaceControl;)Landroid/view/SurfaceControl\$Transaction;".toInstruction())
+                    addInstruction("return-void".toInstruction())
+                }.methodImplementation,
+            )
+
+        assertTrue(isLaunchRevealRenderer(renderer))
+        assertTrue(hasObjectAndIntParameterShape(listOf(view, "I", "Lfixture/PerformanceCallback;"), view))
+        assertFalse(hasObjectAndIntParameterShape(listOf(view, "I", "I")))
+        assertFalse(hasObjectAndIntParameterShape(listOf(view, "I", "Lfixture/PerformanceCallback;", "I")))
+        assertFalse(hasObjectAndIntParameterShape(listOf("Lfixture/Other;", "I", "Lfixture/PerformanceCallback;"), view))
+    }
+
+    @Test
+    fun `launch reveal dismiss fallback leads with the callback holder and takes no Int`() {
+        val holder = "Lfixture/SplashHolder;"
+        assertTrue(isLaunchRevealFallbackShape(listOf(holder), holder))
+        assertTrue(isLaunchRevealFallbackShape(listOf(holder, "Lkotlin/jvm/functions/Function0;"), holder))
+        assertFalse(isLaunchRevealFallbackShape(listOf(holder, "I"), holder))
+        assertFalse(isLaunchRevealFallbackShape(listOf("Lfixture/Other;", "Lkotlin/jvm/functions/Function0;"), holder))
+        assertFalse(isLaunchRevealFallbackShape(listOf("Lfixture/Other;", holder), holder))
     }
 
     @Test

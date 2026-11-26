@@ -1573,12 +1573,16 @@ class NewXResolverLinterTest {
 
         fun extract(source: Method) = resolveInlineResumePositionFactory(
             source,
-            listOf("Ljava/util/List;", "Ljava/util/ArrayList;", "Lfixture/Holder;", "Lkotlin/time/Instant;"),
+            listOf("Ljava/util/List;", "Lfixture/Holder;", "Lkotlin/time/Instant;"),
             "Lfixture/Resume;",
             ImmutableFieldReference("Lfixture/Owner;", "items", "Ljava/util/List;"),
             2,
         ).method
         val extracted = extract(inlineResumeFactoryFixture(escape = false))
+        assertEquals("Ljava/util/ArrayList;", extracted.parameterTypes[1].toString())
+        // 12.46 declares the visible rows as List; the factory parameter follows the field type.
+        val listRows = extract(inlineResumeFactoryFixture(escape = false, rowsType = "Ljava/util/List;"))
+        assertEquals("Ljava/util/List;", listRows.parameterTypes[1].toString())
         val nonzeroSeed = extract(inlineResumeFactoryFixture(escape = false, seed = 1))
         assertTrue(nonzeroSeed.instructions.any {
             it.opcode == Opcode.CONST_4 &&
@@ -1614,7 +1618,7 @@ class NewXResolverLinterTest {
             assertFailsWith<PatchException> {
                 resolveInlineResumePositionFactory(
                     source,
-                    listOf("Ljava/util/List;", "Ljava/util/ArrayList;", "Lfixture/Holder;", "Lkotlin/time/Instant;"),
+                    listOf("Ljava/util/List;", "Lfixture/Holder;", "Lkotlin/time/Instant;"),
                     "Lfixture/Resume;",
                     ImmutableFieldReference("Lfixture/Owner;", "items", "Ljava/util/List;"),
                     2,
@@ -1629,11 +1633,12 @@ class NewXResolverLinterTest {
         bypassSeed: Boolean = false,
         wideOverlapSpill: Boolean = false,
         constantWideOverlapInput: Boolean = false,
+        rowsType: String = "Ljava/util/ArrayList;",
     ): Method {
         val implementation = MethodImplementationBuilder(15)
         fun add(instruction: String) = implementation.addInstruction(instruction.toInstruction())
         add("iget-object v0, v14, Lfixture/Owner;->items:Ljava/util/List;")
-        add("iget-object v1, v14, Lfixture/Owner;->rows:Ljava/util/ArrayList;")
+        add("iget-object v1, v14, Lfixture/Owner;->rows:$rowsType")
         add("iget-object v2, v14, Lfixture/Owner;->holder:Lfixture/Holder;")
         add("const/4 v3, 0x1")
         if (bypassSeed) implementation.addInstruction(BuilderInstruction21t(Opcode.IF_EQZ, 14, implementation.getLabel("seeded")))
@@ -1658,7 +1663,10 @@ class NewXResolverLinterTest {
         implementation.addInstruction(BuilderInstruction21t(Opcode.IF_EQZ, 3, implementation.getLabel(if (escape) "outside" else "end")))
         add("iget v2, v2, Lfixture/Holder;->index:I")
         add("invoke-interface {v0}, Ljava/util/List;->size()I")
-        add("invoke-virtual {v1}, Ljava/util/ArrayList;->size()I")
+        add(
+            if (rowsType == "Ljava/util/List;") "invoke-interface {v1}, Ljava/util/List;->size()I"
+            else "invoke-virtual {v1}, Ljava/util/ArrayList;->size()I",
+        )
         add("const-string v6, \"entry\"")
         add("const-wide/16 v7, 0x0")
         add("const/4 v9, 0x0")

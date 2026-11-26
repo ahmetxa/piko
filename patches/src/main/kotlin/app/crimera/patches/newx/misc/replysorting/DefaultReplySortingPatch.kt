@@ -51,6 +51,7 @@ import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
+import app.morphe.patcher.patch.classDefByOrNull
 
 private fun isRelevanceSget(instruction: Instruction): Boolean {
     if (instruction.opcode != Opcode.SGET_OBJECT) return false
@@ -194,6 +195,20 @@ private object NewXComposeReplySortingFingerprint : Fingerprint(
                 name = "Relevance",
             ),
         ),
+)
+
+/**
+ * The repository initialization without a `Relevance` read at the call site (12.46+). The seed is
+ * then resolved in the default-argument bridge the coroutine calls.
+ */
+private object NewXComposeReplySortingRepositoryFingerprint : Fingerprint(
+    strings = listOf("timelineRepository"),
+    name = "invokeSuspend",
+    returnType = "Ljava/lang/Object;",
+    parameters = listOf("Ljava/lang/Object;"),
+    isStatic = false,
+    superclass = "Lkotlin/coroutines/jvm/internal/SuspendLambda;",
+    interfaces = listOf("Lkotlin/jvm/functions/Function2;"),
 )
 
 /**
@@ -463,20 +478,72 @@ val newXDefaultReplySortingPatch =
 
             // Repository seed: the timeline repository initialization in invokeSuspend.
             val match =
-                requireExactlyOne(
+                requireAtMostOne(
                     label = "NewX Compose reply sorting initializer",
                     candidates = NewXComposeReplySortingFingerprint.matchAllOrNull().orEmpty(),
                 )
-            val repositoryMethod = match.method
-            val targetSget =
-                requireExactlyOne(
-                    label = "reply sorting initializer Relevance sget-object",
-                    candidates = match.instructionMatches.filter { matchedInstruction ->
-                        isRelevanceSget(matchedInstruction.instruction)
-                    },
-                )
-            val targetSgetIndex = targetSget.index
-            val sgetInstruction = targetSget.instruction as? OneRegisterInstruction
+            val repositoryMethod: MutableMethod
+            val targetSgetIndex: Int
+            if (match != null) {
+                repositoryMethod = match.method
+                targetSgetIndex =
+                    requireExactlyOne(
+                        label = "reply sorting initializer Relevance sget-object",
+                        candidates = match.instructionMatches.filter { matchedInstruction ->
+                            isRelevanceSget(matchedInstruction.instruction)
+                        },
+                    ).index
+            } else {
+                // 12.46 omits the ranking mode at the call: the coroutine calls the repository
+                // factory's default-argument bridge, which seeds `Relevance` for an absent argument.
+                val bridges =
+                    NewXComposeReplySortingRepositoryFingerprint.matchAllOrNull().orEmpty().flatMap { candidate ->
+                        candidate.method.instructions.mapNotNull { instruction ->
+                            if (instruction.opcode != Opcode.INVOKE_STATIC &&
+                                instruction.opcode != Opcode.INVOKE_STATIC_RANGE
+                            ) {
+                                return@mapNotNull null
+                            }
+                            val reference = instruction.getReference<MethodReference>() ?: return@mapNotNull null
+                            val parameterTypes = reference.parameterTypes.map(CharSequence::toString)
+                            val callee = requireAtMostOne(
+                                label = "NewX reply sorting repository callee $reference",
+                                candidates = classDefByOrNull(reference.definingClass)?.methods?.filter { method ->
+                                    method.name == reference.name &&
+                                        method.returnType == reference.returnType &&
+                                        method.parameterTypes.map(CharSequence::toString) == parameterTypes
+                                }.orEmpty(),
+                            ) ?: return@mapNotNull null
+                            val seeds = callee.implementation?.instructions?.withIndex()?.filter { (_, seed) ->
+                                isRelevanceSget(seed) &&
+                                    seed.getReference<FieldReference>()?.definingClass in parameterTypes
+                            }.orEmpty()
+                            if (seeds.isEmpty()) null else reference to seeds.map { it.index }
+                        }
+                    }.distinctBy { (reference, _) -> reference.toString() }
+                val (bridgeReference, seedIndices) =
+                    requireExactlyOne(
+                        label = "NewX reply sorting repository default-argument bridge",
+                        candidates = bridges,
+                        describe = { (reference, _) -> reference.toString() },
+                    )
+                repositoryMethod =
+                    requireExactlyOne(
+                        label = "NewX mutable reply sorting repository bridge $bridgeReference",
+                        candidates = mutableClassDefBy(bridgeReference.definingClass).methods.filter { method ->
+                            method.name == bridgeReference.name &&
+                                method.returnType == bridgeReference.returnType &&
+                                method.parameterTypes.map(CharSequence::toString) ==
+                                bridgeReference.parameterTypes.map(CharSequence::toString)
+                        },
+                    )
+                targetSgetIndex =
+                    requireExactlyOne(
+                        label = "reply sorting repository bridge Relevance default in $bridgeReference",
+                        candidates = seedIndices,
+                    )
+            }
+            val sgetInstruction = repositoryMethod.instructions[targetSgetIndex] as? OneRegisterInstruction
                 ?: throw PatchException("Reply sorting initializer Relevance sget-object has no register")
             val sortRegister = sgetInstruction.registerA
             val fieldRef = sgetInstruction.getReference<FieldReference>()

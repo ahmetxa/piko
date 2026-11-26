@@ -58,7 +58,6 @@ private const val CONCURRENT_HASH_MAP_DESCRIPTOR = "Ljava/util/concurrent/Concur
 private const val ENUM_DESCRIPTOR = "Ljava/lang/Enum;"
 private const val OBJECT_DESCRIPTOR = "Ljava/lang/Object;"
 private const val LIST_DESCRIPTOR = "Ljava/util/List;"
-private const val ARRAY_LIST_DESCRIPTOR = "Ljava/util/ArrayList;"
 private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
 private const val INSTANT_DESCRIPTOR = "Lkotlin/time/Instant;"
 private const val TIMELINE_POSITION_STORE_DESCRIPTOR =
@@ -1206,7 +1205,7 @@ val restoreTimelinePositionPatch =
 
             val extracted = resolveInlineResumePositionFactory(
                 saveMethod,
-                listOf(successItemsField.type, ARRAY_LIST_DESCRIPTOR, holderDescriptor, INSTANT_DESCRIPTOR),
+                listOf(successItemsField.type, holderDescriptor, INSTANT_DESCRIPTOR),
                 resumePositionDescriptor,
                 successItemsField,
                 saveHolderRegister,
@@ -1800,7 +1799,7 @@ val restoreTimelinePositionPatch =
                     "NewX save event visible-rows field",
                     mutableClassDefBy(eventType).fields.filter { field ->
                         !AccessFlags.STATIC.isSet(field.accessFlags) &&
-                            field.type == ARRAY_LIST_DESCRIPTOR
+                            field.type == extracted.rowsType
                     },
                 )
             if (!AccessFlags.PUBLIC.isSet(eventRowsField.accessFlags)) {
@@ -1931,7 +1930,7 @@ val restoreTimelinePositionPatch =
                 iget(
                     8,
                     saveAnchorBridge.p0Register + 1,
-                    fieldReference("$eventType->${eventRowsField.name}:$ARRAY_LIST_DESCRIPTOR"),
+                    fieldReference("$eventType->${eventRowsField.name}:${extracted.rowsType}"),
                 )
                 iget(9, saveAnchorBridge.p0Register + 1, eventHolderField)
                 iget(10, saveAnchorBridge.p0Register, clockFieldDefinition)

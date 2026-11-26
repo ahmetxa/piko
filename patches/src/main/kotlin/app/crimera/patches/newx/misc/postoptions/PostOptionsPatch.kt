@@ -375,7 +375,11 @@ private fun injectLabelsAndIcons(contributions: List<PostOptionContribution>) {
                             reference = feedbackField,
                         ),
                     ),
-                custom = { method, _ -> postOptionsFeedbackLookups(method, feedbackField, isMap).size == 1 },
+                // The custom block can run before the field filter, so skip abstract and native methods.
+                custom = { method, _ ->
+                    method.implementation != null &&
+                        postOptionsFeedbackLookups(method, feedbackField, isMap).size == 1
+                },
             )
     val originalRenderer = requireSingleMatch(
         "NewX post-options label renderer",

@@ -480,7 +480,12 @@ private fun resolvePostDetailReplyBarContainers(renderer: Match): Pair<MutableMe
             predicate = Method::isMinimalComposerRendererCaller,
         )
     val minimalContainerCaller =
-        findUniqueCaller(
+        findUniqueCallerOrNull(
+            target = rendererCaller,
+            scope = COMPOSER_MINIMAL_SCOPE,
+            label = "NewX minimal reply-bar composition caller",
+            predicate = Method::isMinimalComposerContainerCaller,
+        ) ?: findUniqueLambdaHost(
             target = rendererCaller,
             scope = COMPOSER_MINIMAL_SCOPE,
             label = "NewX minimal reply-bar composition caller",
@@ -520,7 +525,16 @@ private fun findUniqueCaller(
     scope: String,
     label: String,
     predicate: (Method) -> Boolean,
-): Method {
+): Method =
+    findUniqueCallerOrNull(target, scope, label, predicate)
+        ?: throw PatchException("Expected exactly one $label, found 0: []")
+
+private fun findUniqueCallerOrNull(
+    target: Method,
+    scope: String,
+    label: String,
+    predicate: (Method) -> Boolean,
+): Method? {
     val candidates = buildList {
         classDefForEach { classDef ->
             if (!classDef.type.startsWith(scope)) return@classDefForEach
@@ -531,9 +545,49 @@ private fun findUniqueCaller(
             }
         }
     }
-    val (caller, callSites) = requireExactlyOne(label, candidates)
+    val (caller, callSites) = requireAtMostOne(label, candidates) ?: return null
     requireExactlyOne("$label callsite to $target", callSites)
     return caller
+}
+
+/**
+ * 12.46 hands the reply-bar content to the container as a composable lambda: the container only
+ * allocates the lambda, and the lambda's invoke calls [target]. Resolves the single [predicate]
+ * method in [scope] that allocates exactly one lambda class calling [target].
+ */
+private fun findUniqueLambdaHost(
+    target: Method,
+    scope: String,
+    label: String,
+    predicate: (Method) -> Boolean,
+): Method {
+    val lambdaTypes = buildSet {
+        classDefForEach { classDef ->
+            if (!classDef.type.startsWith(scope)) return@classDefForEach
+            val callsTarget = classDef.methods.any { method ->
+                !AccessFlags.STATIC.isSet(method.accessFlags) && method.callSiteIndices(target).isNotEmpty()
+            }
+            if (callsTarget) add(classDef.type)
+        }
+    }
+    val candidates = buildList {
+        classDefForEach { classDef ->
+            if (!classDef.type.startsWith(scope)) return@classDefForEach
+            classDef.methods.forEach { method ->
+                if (!predicate(method)) return@forEach
+                val allocations = method.implementation?.instructions?.mapIndexedNotNull { index, instruction ->
+                    index.takeIf {
+                        instruction.opcode == Opcode.NEW_INSTANCE &&
+                            instruction.getReference<TypeReference>()?.type in lambdaTypes
+                    }
+                }.orEmpty()
+                if (allocations.isNotEmpty()) add(method to allocations)
+            }
+        }
+    }
+    val (host, allocations) = requireExactlyOne("$label (lambda host)", candidates)
+    requireExactlyOne("$label lambda allocation for $target", allocations)
+    return host
 }
 
 private fun requireNavigationInsetsHook(

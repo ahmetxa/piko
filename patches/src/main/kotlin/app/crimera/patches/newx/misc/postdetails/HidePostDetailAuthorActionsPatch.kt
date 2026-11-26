@@ -186,16 +186,21 @@ private fun resolveFollowButtonCall(method: Method): Int {
     val followResourceId = resourceId(ResourceType.STRING, FOLLOW_RESOURCE_NAME).toInt()
     val instructions = method.implementation?.instructions?.toList()
         ?: throw PatchException("NewX post-detail author action renderer has no body: $method")
-    val candidates = buildList {
+    val shapeMatches = buildList {
         for ((index, instruction) in instructions.withIndex()) {
             if (!instruction.isStaticInvocation()) continue
             val reference = instruction.getReference<MethodReference>() ?: continue
-            if (!reference.isFollowActionComposable()) continue
-            if (!reference.rendersFollowResource(followResourceId)) continue
-            add(index)
+            if (reference.isFollowActionComposable()) add(index to reference)
         }
     }
-    return requireExactlyOne("NewX post-detail Follow button composable in $method", candidates)
+    val labelled = shapeMatches.filter { (_, reference) -> reference.rendersFollowResource(followResourceId) }
+    if (labelled.isNotEmpty()) {
+        return requireExactlyOne("NewX post-detail Follow button composable in $method", labelled).first
+    }
+    // 12.46 builds the Follow label from the relationship state in a mapper lambda, so the
+    // resource no longer sits in the button or its direct helpers. The renderer is already pinned
+    // by the Message label, so the single friendship-shaped button call left is the Follow button.
+    return requireExactlyOne("NewX post-detail Follow button composable in $method", shapeMatches).first
 }
 
 internal fun MethodReference.isFollowActionComposable(): Boolean {

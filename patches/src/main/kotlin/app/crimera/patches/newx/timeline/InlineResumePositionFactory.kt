@@ -39,9 +39,17 @@ internal data class InlineResumePositionFactory(
     val nativeFactoryStartIndex: Int,
     val nativeResultIndex: Int,
     val nativeResultRegister: Int,
+    /** Declared type of the visible-rows input: `ArrayList` through 12.45, `List` from 12.46. */
+    val rowsType: String,
 )
 
-/** Copy only a closed, exception-free factory region; retain the APK's selection algorithm. */
+internal val RESUME_FACTORY_ROWS_TYPES = listOf("Ljava/util/ArrayList;", "Ljava/util/List;")
+
+/**
+ * Copy only a closed, exception-free factory region; retain the APK's selection algorithm.
+ * [parameterTypes] are the items, holder and instant types; the visible-rows type between items and
+ * holder is resolved from the field that feeds the factory (see [RESUME_FACTORY_ROWS_TYPES]).
+ */
 internal fun resolveInlineResumePositionFactory(
     source: Method,
     parameterTypes: List<String>,
@@ -89,8 +97,7 @@ internal fun resolveInlineResumePositionFactory(
 
     var body = code.subList(start, end) + ImmutableInstruction11x(Opcode.RETURN_OBJECT, resultMove.registerA)
     var inputs = resumeFactoryInputs(body)
-    fun fieldInput(fieldMatches: (FieldReference) -> Boolean): Int = requireExactlyOne(
-        "NewX inline resume-position field input",
+    fun fieldInputs(fieldMatches: (FieldReference) -> Boolean): List<Int> =
         inputs.filter { register ->
             (0 until start).any { index ->
                 val instruction = code[index]
@@ -99,13 +106,22 @@ internal fun resolveInlineResumePositionFactory(
                 instruction.opcode == Opcode.IGET_OBJECT && fieldMatches(field) &&
                     code.valueReachesRegister(index, read.registerA, start, register)
             }
+        }
+    fun fieldInput(fieldMatches: (FieldReference) -> Boolean): Int =
+        requireExactlyOne("NewX inline resume-position field input", fieldInputs(fieldMatches))
+    val itemsRegister = fieldInput { it.toString() == itemsField.toString() }
+    val (rowsRegister, rowsType) = requireExactlyOne(
+        "NewX inline resume-position visible-rows input",
+        RESUME_FACTORY_ROWS_TYPES.flatMap { type ->
+            fieldInputs { it.type == type && it.toString() != itemsField.toString() }
+                .filter { it != itemsRegister }
+                .map { register -> register to type }
         },
     )
-    val itemsRegister = fieldInput { it.toString() == itemsField.toString() }
-    val rowsRegister = fieldInput { it.type == "Ljava/util/ArrayList;" }
-    if (fieldInput { it.type == parameterTypes[2] } != holderRegister) {
+    if (fieldInput { it.type == parameterTypes[1] } != holderRegister) {
         throw PatchException("NewX inline resume-position holder no longer reaches the factory")
     }
+    val factoryParameterTypes = listOf(parameterTypes[0], rowsType, parameterTypes[1], parameterTypes[2])
     val clockResult = (code[clockIndex + 1] as OneRegisterInstruction).registerA
     val arguments = listOf(itemsRegister, rowsRegister, holderRegister, clockResult)
     if (arguments.distinct().size != 4 || !inputs.containsAll(arguments)) {
@@ -148,14 +164,14 @@ internal fun resolveInlineResumePositionFactory(
     val method = MutableMethod(
         ImmutableMethod(
             source.definingClass, "piko\$newxResumePosition",
-            parameterTypes.map { ImmutableMethodParameter(it, emptySet(), null) }, resumeType,
+            factoryParameterTypes.map { ImmutableMethodParameter(it, emptySet(), null) }, resumeType,
             AccessFlags.PUBLIC.value or AccessFlags.STATIC.value or AccessFlags.SYNTHETIC.value,
             emptySet(), emptySet(),
             ImmutableMethodImplementation(localCount + 4, body, emptyList(), emptyList()),
         ),
     )
     method.insertHook(0, relocateBranchTargets = false) {
-        arguments.forEachIndexed { index, register -> move(register, method.p0Register + index, parameterTypes[index]) }
+        arguments.forEachIndexed { index, register -> move(register, method.p0Register + index, factoryParameterTypes[index]) }
         requiredConstantSeeds.forEach { (register, value) -> constInt(register, value) }
     }
     return InlineResumePositionFactory(
@@ -164,6 +180,7 @@ internal fun resolveInlineResumePositionFactory(
         start,
         end,
         resultMove.registerA,
+        rowsType,
     )
 }
 

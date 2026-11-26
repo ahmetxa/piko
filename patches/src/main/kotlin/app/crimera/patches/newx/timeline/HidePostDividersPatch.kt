@@ -14,6 +14,7 @@ import app.crimera.bytecode.Target
 import app.crimera.bytecode.insertHook
 import app.crimera.patches.common.destinationRegisterOrNull
 import app.crimera.patches.common.requireExactlyOne
+import app.crimera.patches.common.requireAtMostOne
 import app.crimera.patches.common.resolveConstantOnCurrentPath
 import app.crimera.patches.common.resolveIntegerLiteralOnCurrentPath
 import app.crimera.patches.common.hasComposeShape
@@ -26,6 +27,8 @@ import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.mutableClassDefBy
+import app.morphe.patcher.patch.classDefByOrNull
+import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.string
 import app.morphe.util.cloneMutable
@@ -527,15 +530,63 @@ private fun patchReplyFacepileDivider(
     }
 }
 
-private fun resolveTimelineModuleDividerCallIndex(method: Method): Int {
-    val instructions = method.instructions.toList()
-    val dividers =
-        instructions.timelineModuleDividerItemIndices { adapterType, discriminator ->
-            dividerLambdaCaseBlock(adapterType, discriminator)
-        }
-    return requireExactlyOne(
+private fun Method.timelineModuleDividerItems(): List<Int> =
+    instructions.toList().timelineModuleDividerItemIndices { adapterType, discriminator ->
+        dividerLambdaCaseBlock(adapterType, discriminator)
+    }
+
+private fun resolveTimelineModuleDividerCallIndex(method: Method): Int =
+    requireExactlyOne(
         label = "NewX timeline module divider item",
-        candidates = dividers,
+        candidates = method.timelineModuleDividerItems(),
+    )
+
+/**
+ * 12.46 moved the module items, divider included, out of the builder into a static helper that
+ * receives the LazyListScope. Follow those helper calls when the builder adds no divider itself.
+ */
+private fun resolveTimelineModuleDividerHost(builder: MutableMethod): MutableMethod {
+    if (builder.timelineModuleDividerItems().isNotEmpty()) return builder
+    val helpers =
+        builder.instructions.mapNotNull { instruction ->
+            if (instruction.opcode != Opcode.INVOKE_STATIC && instruction.opcode != Opcode.INVOKE_STATIC_RANGE) {
+                return@mapNotNull null
+            }
+            val reference = instruction.getReference<MethodReference>() ?: return@mapNotNull null
+            val parameters = reference.parameterTypes.map(CharSequence::toString)
+            if (reference.returnType != "V" ||
+                reference.definingClass.startsWith(LAZY_PACKAGE) ||
+                parameters.firstOrNull()?.startsWith(LAZY_PACKAGE) != true
+            ) {
+                return@mapNotNull null
+            }
+            reference
+        }.distinctBy(MethodReference::toString)
+    val hosts =
+        helpers.filter { reference ->
+            val parameters = reference.parameterTypes.map(CharSequence::toString)
+            requireAtMostOne(
+                label = "NewX timeline module helper $reference",
+                candidates = classDefByOrNull(reference.definingClass)?.methods?.filter { method ->
+                    method.name == reference.name &&
+                        method.returnType == reference.returnType &&
+                        method.parameterTypes.map(CharSequence::toString) == parameters
+                }.orEmpty(),
+            )?.let { method -> method.implementation != null && method.timelineModuleDividerItems().isNotEmpty() } == true
+        }
+    val host =
+        requireExactlyOne(
+            label = "NewX timeline module divider helper called from $builder",
+            candidates = hosts,
+        )
+    val hostParameters = host.parameterTypes.map(CharSequence::toString)
+    return requireExactlyOne(
+        label = "NewX mutable timeline module divider helper $host",
+        candidates = mutableClassDefBy(host.definingClass).methods.filter { method ->
+            method.name == host.name &&
+                method.returnType == host.returnType &&
+                method.parameterTypes.map(CharSequence::toString) == hostParameters
+        },
     )
 }
 
@@ -547,11 +598,11 @@ private fun patchTimelineModuleDividers(
             label = "NewX timeline module builder",
             candidates = NewXTimelineModuleBuilderFingerprint.scopedMatchAllOrNull().orEmpty(),
         )
-    val originalMethod = builder.method
+    val originalMethod = resolveTimelineModuleDividerHost(builder.method)
     val originalRegisterCount =
         originalMethod.implementation?.registerCount
             ?: throw PatchException("NewX timeline module builder has no implementation")
-    val owner = mutableClassDefBy(builder.originalClassDef.type)
+    val owner = mutableClassDefBy(originalMethod.definingClass)
     val method =
         originalMethod.cloneMutable(
             additionalRegisters = originalMethod.numberOfParameterRegisters + 2,

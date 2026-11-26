@@ -1,7 +1,7 @@
 package app.crimera.patches.newx.misc.serverlogging
 
 import app.crimera.patches.newx.utils.unsupportedOnMount
-import app.crimera.patches.common.scopedMatchAll
+import app.crimera.patches.common.scopedMatchAllOrNull
 import app.crimera.patches.newx.misc.extension.newXExtensionPatch
 import app.crimera.patches.newx.settings.Categories
 import app.crimera.patches.newx.settings.Groups
@@ -16,9 +16,10 @@ import app.crimera.patches.common.requireExactlyOne
 import app.crimera.bytecode.insertHook
 import app.crimera.bytecode.methodReference
 import app.morphe.patcher.Fingerprint
-import app.morphe.patcher.patch.BytecodePatchContext
 import app.morphe.patcher.patch.PatchException
-import app.morphe.patcher.patch.bytecodePatch
+import app.morphe.patcher.patch.mutableClassDefBy
+import app.morphe.patcher.patch.patch
+import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.string
 import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import app.morphe.patcher.util.getReference
@@ -30,8 +31,11 @@ import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
+import com.android.tools.smali.dexlib2.AccessFlags
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 
 private const val ERROR_PACKAGE = "Lcom/x/repositories/errors/"
+private const val COMPOSER_SCOPE = "Lcom/x/composer/"
 private const val COMPOSER_WORK_SCOPE = "Lcom/x/composer/work/"
 private const val EXCEPTION_DESCRIPTOR = "Ljava/lang/Exception;"
 private const val OBJECT_DESCRIPTOR = "Ljava/lang/Object;"
@@ -53,35 +57,29 @@ private const val LOGGER_DESCRIPTOR = "$EXTENSION_PACKAGE/settings/NewXLogger;"
 private object SubmitWorkHandlerFingerprint : Fingerprint(
     definingClass = COMPOSER_WORK_SCOPE,
     returnType = OBJECT_DESCRIPTOR,
-    filters = listOf(string("SubmitWorkHandler")),
-    custom = { method, _ ->
-        val parameterTypes = method.parameterTypes.map { type -> type.toString() }
-        val instructions = method.implementation?.instructions?.toList().orEmpty()
-        val postFailureFields = instructions.mapNotNull { instruction ->
-            val field = instruction.getReference<FieldReference>() ?: return@mapNotNull null
-            field.takeIf {
-                instruction.opcode == Opcode.SGET_OBJECT &&
-                    field.name == POST_FAILURE_FIELD_NAME
-            }
-        }
-        val throwableFields = instructions.mapNotNull { instruction ->
-            val field = instruction.getReference<FieldReference>() ?: return@mapNotNull null
-            field.takeIf {
-                instruction.opcode == Opcode.IGET_OBJECT &&
-                    field.type == THROWABLE_DESCRIPTOR
-            }
-        }
-        parameterTypes.size == 8 &&
-            parameterTypes[0].isObjectDescriptor() &&
-            parameterTypes[2] == FUNCTION_2_DESCRIPTOR &&
-            parameterTypes[3] == FUNCTION_2_DESCRIPTOR &&
-            parameterTypes[4] == FUNCTION_1_DESCRIPTOR &&
-            parameterTypes[5] == "Z" &&
-            parameterTypes[6] == "I" &&
-            parameterTypes[7] == CONTINUATION_DESCRIPTOR &&
-            postFailureFields.isNotEmpty() &&
-            throwableFields.size == 1
-    },
+    // newx-resolver-lint: allow rigid-signature because SubmitWorkHandler only exists up to 12.45 and its ABI is frozen; 12.46+ resolves the upload runner semantically
+    parameters = listOf(
+        "L",
+        "L",
+        FUNCTION_2_DESCRIPTOR,
+        FUNCTION_2_DESCRIPTOR,
+        FUNCTION_1_DESCRIPTOR,
+        "Z",
+        "I",
+        CONTINUATION_DESCRIPTOR,
+    ),
+    filters = listOf(
+        string("SubmitWorkHandler"),
+        // Failure result throwable.
+        fieldAccess(opcode = Opcode.IGET_OBJECT, type = THROWABLE_DESCRIPTOR),
+        fieldAccess(opcode = Opcode.SGET_OBJECT, name = POST_FAILURE_FIELD_NAME),
+    ),
+)
+
+private object UploadJobRunnerFailureFingerprint : Fingerprint(
+    definingClass = COMPOSER_SCOPE,
+    returnType = OBJECT_DESCRIPTOR,
+    strings = listOf("run: failed step="),
 )
 
 internal data class RegisterLocation(
@@ -159,7 +157,7 @@ private val SERVER_ERROR_CONSTRUCTORS = listOf(
 
 @Suppress("unused")
 val newXServerLoggingPatch =
-    bytecodePatch(
+    patch(
         name = "NewX: Server error logging",
         description = "Captures parsed NewX server errors in memory and exports them on demand.",
         default = false,
@@ -194,11 +192,10 @@ val newXServerLoggingPatch =
         }
     }
 
-context(context: BytecodePatchContext)
 private fun patchServerErrorConstructors() {
     SERVER_ERROR_CONSTRUCTORS.forEach { target ->
         val classDescriptor = "$ERROR_PACKAGE${target.className};"
-        val errorClass = context.mutableClassDefBy(classDescriptor)
+        val errorClass = mutableClassDefBy(classDescriptor)
         if (errorClass.superclass != EXCEPTION_DESCRIPTOR) {
             throw PatchException(
                 "NewX ${target.className} is not an Exception: ${errorClass.superclass}",
@@ -263,9 +260,12 @@ private fun patchServerErrorConstructors() {
     }
 }
 
-context(context: BytecodePatchContext)
 private fun patchSubmitFailureHandler() {
-    val matches = SubmitWorkHandlerFingerprint.scopedMatchAll()
+    val matches = SubmitWorkHandlerFingerprint.scopedMatchAllOrNull().orEmpty()
+    if (matches.isEmpty()) {
+        patchUploadRunnerFailureMapper()
+        return
+    }
     if (matches.size != 1) {
         throw PatchException(
             "Expected one NewX submit work handler, found ${matches.size}: " +
@@ -273,6 +273,63 @@ private fun patchSubmitFailureHandler() {
         )
     }
     patchSubmitFailureMethod(matches.single().method)
+}
+
+/**
+ * 12.46 replaced SubmitWorkHandler with the post-upload job runner. Every failed step converts its
+ * Throwable into the upload error model through one static mapper `(Throwable, step) -> error`; the
+ * runner's failed-step handler takes `(post, error, step, continuation)`, which pins both types.
+ * Capturing at the mapper's entry records each failure with the step it happened in.
+ */
+private fun patchUploadRunnerFailureMapper() {
+    val failureHandler =
+        requireExactlyOne(
+            label = "NewX post-upload failed-step handler",
+            candidates = UploadJobRunnerFailureFingerprint.scopedMatchAllOrNull().orEmpty(),
+        )
+    val parameters = failureHandler.originalMethod.parameterTypes.map(CharSequence::toString)
+    if (parameters.size != 4 || parameters[3] != CONTINUATION_DESCRIPTOR) {
+        throw PatchException("Unexpected NewX post-upload failed-step handler shape: ${failureHandler.originalMethod}")
+    }
+    val errorType = parameters[1]
+    val stepType = parameters[2]
+    val mapperReference =
+        requireExactlyOne(
+            label = "NewX post-upload failure mapper ($THROWABLE_DESCRIPTOR, $stepType) -> $errorType",
+            candidates = failureHandler.originalClassDef.methods.flatMap { method ->
+                method.implementation?.instructions?.mapNotNull { instruction ->
+                    if (instruction.opcode != Opcode.INVOKE_STATIC && instruction.opcode != Opcode.INVOKE_STATIC_RANGE) {
+                        return@mapNotNull null
+                    }
+                    instruction.getReference<MethodReference>()?.takeIf { reference ->
+                        reference.returnType == errorType &&
+                            reference.parameterTypes.map(CharSequence::toString) == listOf(THROWABLE_DESCRIPTOR, stepType)
+                    }
+                }.orEmpty()
+            }.distinctBy(MethodReference::toString),
+        )
+    val mapper =
+        requireExactlyOne(
+            label = "NewX post-upload failure mapper definition $mapperReference",
+            candidates = mutableClassDefBy(mapperReference.definingClass).methods.filter { method ->
+                method.name == mapperReference.name &&
+                    method.returnType == mapperReference.returnType &&
+                    method.parameterTypes.map(CharSequence::toString) ==
+                    mapperReference.parameterTypes.map(CharSequence::toString)
+            },
+        )
+    if (!AccessFlags.STATIC.isSet(mapper.accessFlags) || mapper.implementation == null) {
+        throw PatchException("NewX post-upload failure mapper is not a static method with code: $mapper")
+    }
+    mapper.insertHook(0, relocateBranchTargets = false) {
+        invokeStatic(
+            methodReference(
+                "$LOGGER_DESCRIPTOR->captureSubmitFailure(${THROWABLE_DESCRIPTOR}Ljava/lang/Object;)V",
+            ),
+            mapper.p0Register,
+            mapper.p0Register + 1,
+        )
+    }
 }
 
 private fun patchSubmitFailureMethod(method: MutableMethod) {

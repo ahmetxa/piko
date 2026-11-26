@@ -1,8 +1,11 @@
 package app.crimera.patches.newx.misc.navbar
 
 import app.crimera.patches.newx.utils.unsupportedOnMount
-import app.crimera.patches.common.classDefFlatMap
+import app.crimera.patches.newx.misc.drawer.DrawerItemModel
 import app.crimera.patches.newx.misc.drawer.isDrawerRowRenderer
+import app.crimera.patches.newx.misc.drawer.mutableMethod
+import app.crimera.patches.newx.misc.drawer.resolveDrawerItemModelOrNull
+import app.crimera.patches.newx.misc.drawer.toJavaClassName
 import app.crimera.patches.newx.misc.drawer.isStringResourceLookup
 import app.crimera.patches.newx.misc.extension.newXExtensionPatch
 import app.crimera.patches.newx.settings.Categories
@@ -23,11 +26,13 @@ import app.crimera.patches.common.requireExactlyOne
 import app.crimera.patches.common.resolveIntegerLiteralOnCurrentPath
 import app.crimera.patches.common.valueReachesRegister
 import app.crimera.patches.common.scopedMatchAll
+import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.Match
+import app.morphe.patcher.literal
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
-import app.morphe.patcher.patch.BytecodePatchContext
 import app.morphe.patcher.patch.PatchException
-import app.morphe.patcher.patch.bytecodePatch
+import app.morphe.patcher.patch.mutableClassDefBy
+import app.morphe.patcher.patch.patch
 import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import app.morphe.patcher.util.smali.toInstruction
 import app.morphe.patcher.resource.ResourceType
@@ -75,6 +80,10 @@ private const val REGISTER_TAB_DESCRIPTOR =
     "$NAV_BAR_CATALOG_DESCRIPTOR->registerTab($STRING_DESCRIPTOR$INT_DESCRIPTOR$STRING_DESCRIPTOR)V"
 private const val SET_DESTINATION_CLICK_DESCRIPTOR =
     "$NAV_BAR_REPLACEMENT_DESCRIPTOR->setDestinationClick($STRING_DESCRIPTOR$FUNCTION0_DESCRIPTOR)V"
+private const val REGISTER_DESTINATION_ITEM_DESCRIPTOR =
+    "$NAV_BAR_CATALOG_DESCRIPTOR->registerDestinationItem($STRING_DESCRIPTOR$STRING_DESCRIPTOR)V"
+private const val CAPTURE_ITEM_CLICK_DESCRIPTOR =
+    "$NAV_BAR_REPLACEMENT_DESCRIPTOR->captureItemClick($OBJECT_DESCRIPTOR$FUNCTION0_DESCRIPTOR)V"
 private const val TAB_DATA_FILTER_DESCRIPTOR =
     "$NAV_BAR_FILTER_DESCRIPTOR->filter(Ljava/util/Map;)Ljava/util/Map;"
 private const val MAP_DESCRIPTOR = "Ljava/util/Map;"
@@ -112,14 +121,22 @@ private data class ResolvedNavBarDestination(
     val spec: NavBarDestinationSpec,
     val titleResourceId: Long,
     val iconField: FieldReference,
-    val method: MutableMethod,
-    val callIndex: Int,
-    val clickRegister: Int,
+    val capture: DestinationClickCapture,
 )
+
+/** Where the destination's native drawer click is captured. */
+private sealed interface DestinationClickCapture {
+    /** Title-row releases: the destination owns one row call with its click in [clickRegister]. */
+    data class RowCall(val method: MutableMethod, val callIndex: Int, val clickRegister: Int) :
+        DestinationClickCapture
+
+    /** Item-model releases: the shared item renderer receives this item class and its click. */
+    data class Item(val itemType: String) : DestinationClickCapture
+}
 
 @Suppress("unused")
 val customizeNewXNavBarPatch =
-    bytecodePatch(
+    patch(
         name = "NewX: Customize navigation bar",
         description = "Reorder, hide, and replace NewX bottom navigation bar items.",
     ) {
@@ -154,7 +171,8 @@ val customizeNewXNavBarPatch =
 
             injectNavBarFilter(resolveNewXNavBarFilterTarget(tabDataMatch))
 
-            val drawerRows = resolveDrawerRowCalls()
+            // ITEM-MODEL RELEASES: destinations are drawer item classes instead of title rows.
+            val itemModel = resolveDrawerItemModelOrNull()
             val destinations =
                 NAV_BAR_DESTINATIONS.mapNotNull { spec ->
                     if (!hasResourceId(ResourceType.STRING, spec.titleResourceName)) {
@@ -164,7 +182,11 @@ val customizeNewXNavBarPatch =
                                 spec.titleResourceName,
                         )
                     }
-                    resolveNavBarDestination(spec, drawerRows)
+                    if (itemModel != null) {
+                        resolveItemNavBarDestination(spec, itemModel)
+                    } else {
+                        resolveNavBarDestination(spec)
+                    }
                 }
             val contentTarget = resolveNavBarItemContent(tabData)
             val iconFields = destinations.map { it.iconField } + contentTarget.tabIconFields.values
@@ -172,6 +194,7 @@ val customizeNewXNavBarPatch =
 
             injectSettingsRegistrations(destinations, contentTarget.tabIconFields, iconDrawables)
             injectDestinationClickCaptures(destinations)
+            itemModel?.let(::injectItemClickCapture)
 
             val tabDataConstructor = resolveTabDataValueConstructor(tabData.tabDataValueType)
 
@@ -246,29 +269,28 @@ private fun NavBarItemContentTarget.injectReplacementOverride(tabDataConstructor
     val paramTypes = tabDataConstructor.parameterTypes.map(CharSequence::toString)
     method.insertHook(
         index = rendererCallIndex,
-        excludedRegisters = listOf(iconRegister, labelRegister, tabDataValueRegister, thisRegister),
+        excludedRegisters = listOf(iconRegister, labelRegister, tabDataValueRegister, navigationRegister),
         // The label switch jumps straight at the renderer call, so every case has to run the hook.
         relocateBranchTargets = true,
     ) {
         val instanceRegister = scratchRegister()
         val workRegister = scratchRegister()
 
-        // The receiver is preserved in a local above the original frame, so it is moved into the
-        // four-bit work register before every field read (format 22c cannot encode the receiver).
-        move(workRegister, thisRegister, OBJECT_DESCRIPTOR)
-        iget(workRegister, workRegister, navigationField)
+        // Captured content keeps its receiver in a high local; direct content keeps the tab itself.
+        move(workRegister, navigationRegister, OBJECT_DESCRIPTOR)
+        navigationField?.let { iget(workRegister, workRegister, it) }
         invokeStatic(methodReference(OVERRIDE_ICON_DESCRIPTOR), workRegister, iconRegister)
         moveResult(workRegister, iconType)
         checkCast(workRegister, iconType)
         move(iconRegister, workRegister, OBJECT_DESCRIPTOR)
 
-        move(workRegister, thisRegister, OBJECT_DESCRIPTOR)
-        iget(workRegister, workRegister, navigationField)
+        move(workRegister, navigationRegister, OBJECT_DESCRIPTOR)
+        navigationField?.let { iget(workRegister, workRegister, it) }
         invokeStatic(methodReference(OVERRIDE_LABEL_DESCRIPTOR), workRegister, labelRegister)
         moveResult(labelRegister, STRING_DESCRIPTOR)
 
-        move(workRegister, thisRegister, OBJECT_DESCRIPTOR)
-        iget(workRegister, workRegister, navigationField)
+        move(workRegister, navigationRegister, OBJECT_DESCRIPTOR)
+        navigationField?.let { iget(workRegister, workRegister, it) }
         invokeStatic(methodReference(SHOULD_CLEAR_BADGE_DESCRIPTOR), workRegister)
         moveResult(workRegister, "Z")
         ifEqz(workRegister, Target.Original)
@@ -285,7 +307,11 @@ private fun NavBarItemContentTarget.injectReplacementOverride(tabDataConstructor
 
     // Preserve the receiver before the compiler reuses the parameter registers for the icon and
     // the resolved label. Inserted last so the renderer call index above stayed valid.
-    method.insertHook(index = 0, relocateBranchTargets = false) { move(thisRegister, method.p0Register, OBJECT_DESCRIPTOR) }
+    if (navigationField != null) {
+        method.insertHook(index = 0, relocateBranchTargets = false) {
+            move(navigationRegister, method.p0Register, OBJECT_DESCRIPTOR)
+        }
+    }
 }
 
 private data class DrawerRowCall(
@@ -297,58 +323,54 @@ private data class DrawerRowCall(
 )
 
 /**
- * Collects every title-based drawer row renderer call. Rows can live in a lazy row lambda outside
- * the drawer package, so no package scope is assumed.
+ * Collects the title-based drawer row renderer calls of the methods that load one of the title
+ * resource ids. Rows can live in a lazy row lambda outside the drawer package, so no package scope
+ * is assumed.
  */
-context(context: BytecodePatchContext)
-private fun resolveDrawerRowCalls(): List<DrawerRowCall> {
-    // Keep this APK-wide scan immutable. Calling mutableClassDefBy for every class materializes a
-    // mutable proxy for the entire APK and is the source of patch-time OOMs on manager-sized heaps.
-    return classDefFlatMap { classDef ->
-        classDef.methods.flatMap { method ->
-            if (method.implementation == null) return@flatMap emptyList()
-            val methodInstructions = method.implementation?.instructions?.toList() ?: return@flatMap emptyList()
-            methodInstructions.mapIndexedNotNull { index, instruction ->
-                if (instruction.opcode != Opcode.INVOKE_STATIC_RANGE) return@mapIndexedNotNull null
-                val call = instruction as? Instruction3rc ?: return@mapIndexedNotNull null
-                val renderer = instruction.getReference<MethodReference>() ?: return@mapIndexedNotNull null
-                if (!renderer.isDrawerRowRenderer()) return@mapIndexedNotNull null
-                val titleRegister = call.startRegister
-                val titleResourceId =
-                    methodInstructions.resolveTitleResourceIdAtRowCall(index, titleRegister)
-                        ?: return@mapIndexedNotNull null
-                val iconField =
-                    methodInstructions.resolveIconField(index, titleRegister + 1)
-                        ?: return@mapIndexedNotNull null
-                DrawerRowCall(
-                    method = method,
-                    callIndex = index,
-                    call = call,
-                    titleResourceId = titleResourceId,
-                    iconField = iconField,
-                )
-            }
+private fun resolveDrawerRowCalls(titleResourceIds: Set<Long>): List<DrawerRowCall> {
+    return titleResourceIds.flatMap { titleResourceId ->
+        Fingerprint(filters = listOf(literal(titleResourceId))).matchAllOrNull().orEmpty()
+    }.map { it.originalMethod }.distinct().flatMap { method ->
+        if (method.implementation == null) return@flatMap emptyList()
+        val methodInstructions = method.implementation?.instructions?.toList() ?: return@flatMap emptyList()
+        methodInstructions.mapIndexedNotNull { index, instruction ->
+            if (instruction.opcode != Opcode.INVOKE_STATIC_RANGE) return@mapIndexedNotNull null
+            val call = instruction as? Instruction3rc ?: return@mapIndexedNotNull null
+            val renderer = instruction.getReference<MethodReference>() ?: return@mapIndexedNotNull null
+            if (!renderer.isDrawerRowRenderer()) return@mapIndexedNotNull null
+            val titleRegister = call.startRegister
+            val titleResourceId =
+                methodInstructions.resolveTitleResourceIdAtRowCall(index, titleRegister)
+                    ?: return@mapIndexedNotNull null
+            val iconField =
+                methodInstructions.resolveIconField(index, titleRegister + 1)
+                    ?: return@mapIndexedNotNull null
+            DrawerRowCall(
+                method = method,
+                callIndex = index,
+                call = call,
+                titleResourceId = titleResourceId,
+                iconField = iconField,
+            )
         }
     }
 }
 
-context(context: BytecodePatchContext)
 private fun resolveNavBarDestination(
     spec: NavBarDestinationSpec,
-    rows: List<DrawerRowCall>,
 ): ResolvedNavBarDestination {
     val titleResourceId = resourceId(ResourceType.STRING, spec.titleResourceName)
     val alternateTitleResourceId =
         spec.alternateTitleResourceName?.let { resourceId(ResourceType.STRING, it) }
     val titleResourceIds = listOfNotNull(titleResourceId, alternateTitleResourceId).toSet()
-    val matches = rows.filter { it.titleResourceId.toLong() in titleResourceIds }
+    val matches = resolveDrawerRowCalls(titleResourceIds).filter { it.titleResourceId.toLong() in titleResourceIds }
     val row =
         requireExactlyOne(
             "NewX drawer row for ${spec.titleResourceName}",
             matches,
         ) { "${it.method} @ ${it.callIndex}" }
     val mutableMethodCandidates =
-        context.mutableClassDefBy(row.method.definingClass).methods.filter { method ->
+        mutableClassDefBy(row.method.definingClass).methods.filter { method ->
             method.name == row.method.name &&
                 method.returnType == row.method.returnType &&
                 method.parameterTypes.map(CharSequence::toString) ==
@@ -363,10 +385,72 @@ private fun resolveNavBarDestination(
         spec = spec,
         titleResourceId = titleResourceId,
         iconField = row.iconField,
-        method = mutableMethod,
-        callIndex = row.callIndex,
-        clickRegister = row.call.startRegister + 2,
+        capture =
+            DestinationClickCapture.RowCall(
+                method = mutableMethod,
+                callIndex = row.callIndex,
+                clickRegister = row.call.startRegister + 2,
+            ),
     )
+}
+
+/**
+ * Item-model destination: the single item class whose title mapper branch loads the
+ * destination title (or its alternate), with that item's static icon.
+ */
+private fun resolveItemNavBarDestination(
+    spec: NavBarDestinationSpec,
+    model: DrawerItemModel,
+): ResolvedNavBarDestination {
+    val titleResourceId = resourceId(ResourceType.STRING, spec.titleResourceName)
+    val alternateTitleResourceId =
+        spec.alternateTitleResourceName
+            ?.takeIf { hasResourceId(ResourceType.STRING, it) }
+            ?.let { resourceId(ResourceType.STRING, it) }
+    val titleResourceIds = listOfNotNull(titleResourceId, alternateTitleResourceId).map(Long::toInt).distinct()
+    val branches = titleResourceIds.flatMap(model::branchesWithTitle).distinctBy { it.itemType }
+    if (branches.isEmpty()) {
+        val nested = titleResourceIds.flatMap(model::branchesWithNestedTitle).distinctBy { it.itemType }
+        throw PatchException(
+            "NewX drawer item for ${spec.titleResourceName} is not dispatched by its own class" +
+                (if (nested.isEmpty()) "" else "; it is nested in ${nested.joinToString { it.itemType }}") +
+                ", so its click cannot be attributed to one destination",
+        )
+    }
+    val branch = requireExactlyOne("NewX drawer item for ${spec.titleResourceName}", branches) { it.itemType }
+    val iconField =
+        branch.iconField
+            ?: throw PatchException("NewX drawer item ${branch.itemType} for ${spec.titleResourceName} has no static icon")
+    return ResolvedNavBarDestination(
+        spec = spec,
+        titleResourceId = titleResourceId,
+        iconField = iconField,
+        capture = DestinationClickCapture.Item(branch.itemType),
+    )
+}
+
+/**
+ * Captures (item, click) at the item renderer entry. The extension maps the item class to the
+ * registered destinations. Entry registers are all free, so four-bit scratch registers suffice
+ * for the non-range invoke.
+ */
+private fun injectItemClickCapture(model: DrawerItemModel) {
+    val method = model.itemRenderer.mutableMethod()
+    val parameterWidths = method.parameterTypes.map { if (it == "J" || it == "D") 2 else 1 }
+    val firstParameterRegister = method.p0Register
+    val itemRegister = firstParameterRegister + parameterWidths.take(model.itemParameterIndex).sum()
+    val clickRegister = firstParameterRegister + parameterWidths.take(model.clickParameterIndex).sum()
+    method.insertHook(
+        index = 0,
+        excludedRegisters = listOf(itemRegister, clickRegister),
+        relocateBranchTargets = false,
+    ) {
+        val item = scratchRegister(RegisterLimit.FOUR_BIT)
+        val click = scratchRegister(RegisterLimit.FOUR_BIT)
+        move(item, itemRegister, OBJECT_DESCRIPTOR)
+        move(click, clickRegister, FUNCTION0_DESCRIPTOR)
+        invokeStatic(methodReference(CAPTURE_ITEM_CLICK_DESCRIPTOR), item, click)
+    }
 }
 
 internal fun List<Instruction>.resolveTitleResourceIdAtRowCall(
@@ -414,7 +498,6 @@ internal fun List<Instruction>.resolveIconField(
     return null
 }
 
-context(context: BytecodePatchContext)
 private fun injectSettingsRegistrations(
     destinations: List<ResolvedNavBarDestination>,
     tabIconFields: Map<String, FieldReference>,
@@ -422,13 +505,20 @@ private fun injectSettingsRegistrations(
 ) {
     val registerDestination = methodReference(REGISTER_DESTINATION_DESCRIPTOR)
     val registerTab = methodReference(REGISTER_TAB_DESCRIPTOR)
-    SettingsRegistrationState.inject(context) {
+    val registerDestinationItem = methodReference(REGISTER_DESTINATION_ITEM_DESCRIPTOR)
+    SettingsRegistrationState.inject {
         destinations.forEach { destination ->
             constString(0, destination.spec.id)
             constInt(1, destination.titleResourceId.toInt())
             sget(2, destination.iconField)
             constInt(3, iconDrawables.getValue(destination.iconField.toString()))
             invokeStatic(registerDestination, 0, 1, 2, 3)
+            val capture = destination.capture
+            if (capture is DestinationClickCapture.Item) {
+                constString(0, destination.spec.id)
+                constString(1, capture.itemType.toJavaClassName())
+                invokeStatic(registerDestinationItem, 0, 1)
+            }
         }
         NAV_BAR_NATIVE_TAB_OPTIONS.forEach { (name, labelResourceName) ->
             constString(0, name)
@@ -439,11 +529,10 @@ private fun injectSettingsRegistrations(
     }
 }
 
-context(context: BytecodePatchContext)
 internal fun resolveIconDrawables(fields: Collection<FieldReference>): Map<String, Int> {
     val drawables = mutableMapOf<String, Int>()
     fields.groupBy { field -> field.definingClass }.forEach { (classType, classFields) ->
-        val iconClass = context.mutableClassDefBy(classType)
+        val iconClass = mutableClassDefBy(classType)
         val initializers =
             iconClass.methods.filter { method ->
                 method.name == "<clinit>" && method.parameterTypes.isEmpty() && method.returnType == "V"
@@ -503,10 +592,13 @@ internal fun MutableMethod.resolveIconDrawableMap(iconType: String): Map<String,
     return drawables
 }
 
-context(context: BytecodePatchContext)
 private fun injectDestinationClickCaptures(destinations: List<ResolvedNavBarDestination>) {
-    val classDef = context.mutableClassDefBy(NAV_BAR_REPLACEMENT_DESCRIPTOR)
-    destinations.sortedByDescending { it.callIndex }.forEach { destination ->
+    val classDef = mutableClassDefBy(NAV_BAR_REPLACEMENT_DESCRIPTOR)
+    val rowCalls =
+        destinations.mapNotNull { destination ->
+            (destination.capture as? DestinationClickCapture.RowCall)?.let { destination to it }
+        }
+    rowCalls.sortedByDescending { (_, capture) -> capture.callIndex }.forEach { (destination, capture) ->
         val destinationIndex =
             NAV_BAR_DESTINATIONS.indexOfFirst { spec -> spec.id == destination.spec.id }
         if (destinationIndex < 0) {
@@ -547,7 +639,7 @@ private fun injectDestinationClickCaptures(destinations: List<ResolvedNavBarDest
             returnVoid()
         }
 
-        destination.method.insertHook(destination.callIndex, relocateBranchTargets = false) {
+        capture.method.insertHook(capture.callIndex, relocateBranchTargets = false) {
             invokeStatic(
                 ImmutableMethodReference(
                     NAV_BAR_REPLACEMENT_DESCRIPTOR,
@@ -555,7 +647,7 @@ private fun injectDestinationClickCaptures(destinations: List<ResolvedNavBarDest
                     listOf(FUNCTION0_DESCRIPTOR),
                     "V",
                 ),
-                destination.clickRegister,
+                capture.clickRegister,
             )
         }
     }

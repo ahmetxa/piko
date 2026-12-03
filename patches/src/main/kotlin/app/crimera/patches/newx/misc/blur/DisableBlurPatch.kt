@@ -16,6 +16,7 @@ import app.crimera.patches.newx.settings.newXToggle
 import app.crimera.patches.settings.settingStrings
 import app.crimera.patches.newx.utils.Constants.COMPATIBILITY_NEW_X
 import app.crimera.patches.common.requireExactlyOne
+import app.crimera.bytecode.RegisterLimit
 import app.crimera.bytecode.Target
 import app.crimera.bytecode.insertHook
 import app.morphe.patcher.patch.PatchException
@@ -28,12 +29,16 @@ import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction35c
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.StringReference
 
 private const val HAZE_SCOPE = "Ldev/chrisbanes/haze/"
 private const val BOOLEAN_DESCRIPTOR = "Z"
+private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
 private const val BOOLEAN_VALUE_OF_DESCRIPTOR = "Ljava/lang/Boolean;->valueOf(Z)Ljava/lang/Boolean;"
 private const val COLLECTION_DESCRIPTOR = "Ljava/util/Collection;"
+private const val RESOLVED_HAZE_BLUR_STYLE_MARKER = "ResolvedHazeBlurStyle(blurEnabled="
 
 /**
  * 12.30 moved blur configuration off the Haze node property into the effect-scope recorder: the
@@ -66,22 +71,115 @@ private fun Method.isHazeBlurEnabledRecorder(): Boolean {
     }
 }
 
-private fun resolveHazeBlurEnabledRecorder(): MutableMethod {
+private fun Method.isResolvedHazeBlurStyleToString(): Boolean {
+    if (name != "toString" || parameterTypes.isNotEmpty() || returnType != STRING_DESCRIPTOR) return false
+    val instructions = implementation?.instructions ?: return false
+    return instructions.any { instruction ->
+        instruction.opcode == Opcode.CONST_STRING &&
+            instruction.getReference<StringReference>()?.string == RESOLVED_HAZE_BLUR_STYLE_MARKER
+    }
+}
+
+private fun resolveHazeBlurDisabledTarget(): Pair<Boolean, MutableMethod> {
     val recorderClasses = mutableListOf<String>()
+    val styleClasses = mutableListOf<String>()
     classDefForEach { classDef ->
         if (!classDef.type.startsWith(HAZE_SCOPE)) return@classDefForEach
         if (classDef.methods.any { method -> method.implementation != null && method.isHazeBlurEnabledRecorder() }) {
             recorderClasses += classDef.type
         }
-    }
-    val recorderClass =
-        requireExactlyOne("NewX Haze blur override recorder class", recorderClasses) { it }
-    val recorderMethods =
-        mutableClassDefBy(recorderClass).methods.filter { method ->
-            method.isHazeBlurEnabledRecorder()
+        if (classDef.methods.any { method -> method.isResolvedHazeBlurStyleToString() }) {
+            styleClasses += classDef.type
         }
-    return requireExactlyOne("NewX Haze blur override recorder setter", recorderMethods) {
-        it.toString()
+    }
+    if (recorderClasses.isNotEmpty()) {
+        val recorderClass =
+            requireExactlyOne("NewX Haze blur override recorder class", recorderClasses) { it }
+        val recorderMethods =
+            mutableClassDefBy(recorderClass).methods.filter { method ->
+                method.isHazeBlurEnabledRecorder()
+            }
+        return false to requireExactlyOne("NewX Haze blur override recorder setter", recorderMethods) {
+            it.toString()
+        }
+    }
+    val styleClass =
+        requireExactlyOne("NewX Haze blur style class", styleClasses) { it }
+    val styleMutableClass = mutableClassDefBy(styleClass)
+    val constructors = styleMutableClass.methods.filter { it.name == "<init>" && it.returnType == "V" }
+    return true to requireExactlyOne("NewX Haze blur style constructor", constructors) { it.toString() }
+}
+
+private fun resolveHazeStyleBlurEnabledField(styleClassType: String): FieldReference {
+    val styleClass = mutableClassDefBy(styleClassType)
+    val toStringMethod =
+        requireExactlyOne(
+            "NewX Haze blur style toString",
+            styleClass.methods.filter { it.isResolvedHazeBlurStyleToString() },
+        ) { it.toString() }
+    val instructions =
+        toStringMethod.implementation?.instructions?.toList()
+            ?: throw PatchException("NewX Haze blur style toString has no implementation")
+    val markerIndex =
+        requireExactlyOne(
+            "NewX Haze blurEnabled toString marker",
+            instructions.mapIndexedNotNull { index, instruction ->
+                index.takeIf {
+                    instruction.opcode == Opcode.CONST_STRING &&
+                        instruction.getReference<StringReference>()?.string == RESOLVED_HAZE_BLUR_STYLE_MARKER
+                }
+            },
+        ) { "index $it" }
+    val blurEnabledRead =
+        (markerIndex + 1 until instructions.size)
+            .firstNotNullOfOrNull { index ->
+                val instruction = instructions[index]
+                if (instruction.opcode != Opcode.IGET_BOOLEAN) return@firstNotNullOfOrNull null
+                val field = instruction.getReference<FieldReference>() ?: return@firstNotNullOfOrNull null
+                field.takeIf { it.definingClass == styleClassType && it.type == BOOLEAN_DESCRIPTOR }
+            }
+            ?: throw PatchException("NewX Haze blurEnabled field read not found after marker in $styleClassType")
+    return blurEnabledRead
+}
+
+private fun patchHazeBlurStyleConstructor(
+    method: MutableMethod,
+    disableBlur: ToggleSettingDefinition,
+) {
+    val blurEnabledField = resolveHazeStyleBlurEnabledField(method.definingClass)
+    val instructions =
+        method.implementation?.instructions?.toList()
+            ?: throw PatchException("NewX Haze blur style constructor has no implementation")
+    val returnIndex =
+        requireExactlyOne(
+            "NewX Haze blur style constructor return",
+            instructions.mapIndexedNotNull { index, instruction ->
+                index.takeIf { instruction.opcode == Opcode.RETURN_VOID }
+            },
+        ) { "index $it" }
+    val receiverRegister = method.p0Register
+    val read =
+        disableBlur.injectRead(
+            method = method,
+            index = returnIndex,
+            excludedRegisters = listOf(receiverRegister),
+            registerConstraint = SettingReadRegisterConstraint.FOUR_BIT,
+        )
+    method.insertHook(
+        index = read.nextIndex,
+        relocateBranchTargets = false,
+    ) {
+        ifEqz(read.register, Target.Original)
+        val targetReceiver =
+            if (receiverRegister in 0..15) {
+                receiverRegister
+            } else {
+                scratchRegister(RegisterLimit.FOUR_BIT).also {
+                    move(it, receiverRegister, method.definingClass)
+                }
+            }
+        constInt(read.register, 0)
+        iput(read.register, targetReceiver, blurEnabledField)
     }
 }
 
@@ -145,7 +243,11 @@ val newXDisableBlurPatch =
             )
 
         execute {
-            val setter = resolveHazeBlurEnabledRecorder()
-            patchHazeBlurSetter(setter, disableBlur)
+            val (isStyleConstructor, target) = resolveHazeBlurDisabledTarget()
+            if (isStyleConstructor) {
+                patchHazeBlurStyleConstructor(target, disableBlur)
+            } else {
+                patchHazeBlurSetter(target, disableBlur)
+            }
         }
     }

@@ -77,7 +77,7 @@ private data class NavBarDestinationSpec(
 
 private val NAV_BAR_DESTINATIONS =
     listOf(
-        NavBarDestinationSpec("BOOKMARKS", "bookmarks_title"),
+        NavBarDestinationSpec("BOOKMARKS", "bookmarks_title", optional = true),
         NavBarDestinationSpec("PROFILE", "drawer_profile_title"),
         NavBarDestinationSpec("LISTS", "drawer_lists"),
         NavBarDestinationSpec(
@@ -286,7 +286,7 @@ private fun NavBarItemContentTarget.injectReplacementOverride(tabDataConstructor
 private fun resolveItemNavBarDestination(
     spec: NavBarDestinationSpec,
     model: DrawerItemModel,
-): ResolvedNavBarDestination {
+): ResolvedNavBarDestination? {
     val titleResourceId = resourceId(ResourceType.STRING, spec.titleResourceName)
     val alternateTitleResourceId =
         spec.alternateTitleResourceName
@@ -296,6 +296,7 @@ private fun resolveItemNavBarDestination(
     val branches = titleResourceIds.flatMap(model::branchesWithTitle).distinctBy { it.itemType }
     if (branches.isEmpty()) {
         val nested = titleResourceIds.flatMap(model::branchesWithNestedTitle).distinctBy { it.itemType }
+        if (nested.isEmpty() && spec.optional) return null
         throw PatchException(
             "NewX drawer item for ${spec.titleResourceName} is not dispatched by its own class" +
                 (if (nested.isEmpty()) "" else "; it is nested in ${nested.joinToString { it.itemType }}") +

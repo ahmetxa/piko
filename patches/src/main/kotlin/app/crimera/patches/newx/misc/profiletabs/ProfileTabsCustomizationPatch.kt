@@ -63,7 +63,6 @@ private const val PROFILE_TAB_REGISTER_DESCRIPTOR =
 private val PROFILE_TAB_STABLE_STRINGS =
     listOf(
         "x_lite_profile_combined_posts_highlights_enabled",
-        "x_lite_profile_photos_videos_tabs_enabled",
         "x_lite_profile_all_posts_tab_enabled",
     )
 

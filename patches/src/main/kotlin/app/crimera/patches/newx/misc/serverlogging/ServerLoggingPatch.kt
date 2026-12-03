@@ -24,6 +24,7 @@ import app.morphe.patcher.string
 import app.morphe.patcher.util.getReference
 import app.morphe.patcher.util.p0Register
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
 
 private const val ERROR_PACKAGE = "Lcom/x/repositories/errors/"
@@ -56,19 +57,16 @@ private const val EXCEPTION_DESCRIPTOR = "Ljava/lang/Exception;"
 
 private data class ServerErrorConstructor(
     val className: String,
-    val parameterTypes: List<String>,
     val marker: String,
 )
 
 private val SERVER_ERROR_CONSTRUCTORS = listOf(
     ServerErrorConstructor(
         className = "XErrors",
-        parameterTypes = listOf(LIST_DESCRIPTOR, STRING_DESCRIPTOR),
         marker = "XErrors(errors=",
     ),
     ServerErrorConstructor(
         className = "HttpException",
-        parameterTypes = listOf("I", INTEGER_DESCRIPTOR, STRING_DESCRIPTOR, STRING_DESCRIPTOR),
         marker = "HttpException(code=",
     ),
 )
@@ -122,14 +120,16 @@ private fun patchServerErrorConstructors() {
 
         val constructors = errorClass.methods.filter { method ->
             method.name == "<init>" &&
-                method.parameterTypes.map { type -> type.toString() } == target.parameterTypes
+                method.implementation?.instructions?.any { instruction ->
+                    (instruction.opcode == Opcode.INVOKE_DIRECT ||
+                        instruction.opcode == Opcode.INVOKE_DIRECT_RANGE) &&
+                        instruction.getReference<MethodReference>()?.let { reference ->
+                            reference.definingClass == EXCEPTION_DESCRIPTOR && reference.name == "<init>"
+                        } == true
+                } == true
         }
-        if (constructors.size != 1) {
-            throw PatchException(
-                "Expected one NewX ${target.className} constructor, found " +
-                    "${constructors.size}: ${constructors.joinToString()}",
-            )
-        }
+        val constructor =
+            requireExactlyOne("NewX ${target.className} constructor", constructors) { it.toString() }
 
         val toStringMethods = errorClass.methods.filter { method ->
             method.name == "toString" &&
@@ -154,7 +154,6 @@ private fun patchServerErrorConstructors() {
             )
         }
 
-        val constructor = constructors.single()
         val implementation = constructor.implementation
             ?: throw PatchException("NewX ${target.className} constructor has no implementation")
         val returnIndices = implementation.instructions.mapIndexedNotNull { index, instruction ->

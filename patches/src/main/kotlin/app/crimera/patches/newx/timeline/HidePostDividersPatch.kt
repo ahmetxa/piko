@@ -569,7 +569,7 @@ private fun Method.timelineModuleLazyHelpers(): List<Method> {
     }
 }
 
-private fun resolveTimelineModuleDividerTarget(builderMethod: Method): TimelineModuleDividerTarget {
+private fun resolveTimelineModuleDividerOwner(builderMethod: Method): Method {
     val candidateMethods = listOf(builderMethod) + builderMethod.timelineModuleLazyHelpers()
     val targets =
         candidateMethods.flatMap { candidate ->
@@ -580,11 +580,13 @@ private fun resolveTimelineModuleDividerTarget(builderMethod: Method): TimelineM
                 TimelineModuleDividerTarget(method = candidate, callIndex = callIndex)
             }
         }
+    if (targets.isEmpty()) {
+        throw PatchException("Expected at least one NewX timeline module divider item, found 0")
+    }
     return requireExactlyOne(
-        label = "NewX timeline module divider item",
-        candidates = targets,
-        describe = { target -> "${target.method}@${target.callIndex}" },
-    )
+        label = "NewX timeline module divider owner",
+        candidates = targets.map { it.method }.distinctBy { it.toString() },
+    ) { it.toString() }
 }
 
 private fun patchTimelineModuleDividers(
@@ -595,8 +597,7 @@ private fun patchTimelineModuleDividers(
             label = "NewX timeline module builder",
             candidates = NewXTimelineModuleBuilderFingerprint.scopedMatchAllOrNull().orEmpty(),
         )
-    val target = resolveTimelineModuleDividerTarget(builder.originalMethod)
-    val originalMethod = target.method
+    val originalMethod = resolveTimelineModuleDividerOwner(builder.originalMethod)
     val originalRegisterCount =
         originalMethod.implementation?.registerCount
             ?: throw PatchException("NewX timeline module divider owner has no implementation")
@@ -619,25 +620,26 @@ private fun patchTimelineModuleDividers(
     owner.methods.add(method)
 
     // cloneMutable prepends parameter-preserving moves, shifting instruction indices.
-    val callIndex =
-        requireExactlyOne(
-            label = "NewX timeline module divider item after clone",
-            candidates =
-                method.instructions.toList().timelineModuleDividerItemIndices { adapterType, discriminator ->
-                    dividerLambdaCaseBlock(adapterType, discriminator)
-                },
-        )
+    val callIndices =
+        method.instructions.toList().timelineModuleDividerItemIndices { adapterType, discriminator ->
+            dividerLambdaCaseBlock(adapterType, discriminator)
+        }
+    if (callIndices.isEmpty()) {
+        throw PatchException("NewX timeline module divider item disappeared after clone in $method")
+    }
     val settingRegister = originalRegisterCount
-    val read =
-        setting.injectReadWithDefault(
-            method = method,
-            index = callIndex,
-            defaultValue = false,
-            registerRange = settingRegister..settingRegister + 1,
-        )
-    method.insertHook(index = read.nextIndex, relocateBranchTargets = false) {
-        // Skip the divider call (the original instruction) when the setting is enabled.
-        ifNez(read.register, Target.AfterOriginal(1))
+    for (callIndex in callIndices.sortedDescending()) {
+        val read =
+            setting.injectReadWithDefault(
+                method = method,
+                index = callIndex,
+                defaultValue = false,
+                registerRange = settingRegister..settingRegister + 1,
+            )
+        method.insertHook(index = read.nextIndex, relocateBranchTargets = false) {
+            // Skip the divider call (the original instruction) when the setting is enabled.
+            ifNez(read.register, Target.AfterOriginal(1))
+        }
     }
 }
 

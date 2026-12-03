@@ -179,8 +179,10 @@ class NewXResolverLinterTest {
 
         assertTrue(isLaunchRevealRenderer(renderer))
         assertTrue(hasObjectAndIntParameterShape(listOf(view, "I", "Lfixture/PerformanceCallback;"), view))
-        assertFalse(hasObjectAndIntParameterShape(listOf(view, "I", "I")))
-        assertFalse(hasObjectAndIntParameterShape(listOf(view, "I", "Lfixture/PerformanceCallback;", "I")))
+        assertTrue(hasObjectAndIntParameterShape(listOf(view, "I", "I", "Lfixture/PerformanceCallback;"), view))
+        assertFalse(hasObjectAndIntParameterShape(listOf(view, "Lfixture/PerformanceCallback;"), view))
+        assertFalse(hasObjectAndIntParameterShape(listOf("I", "I")))
+        assertFalse(hasObjectAndIntParameterShape(listOf(view, "I", "Lfixture/PerformanceCallback;", "Z"), view))
         assertFalse(hasObjectAndIntParameterShape(listOf("Lfixture/Other;", "I", "Lfixture/PerformanceCallback;"), view))
     }
 

@@ -460,7 +460,6 @@ private fun resolveInlineActionBarModels(
         listOf(
             Fingerprint(
                 definingClass = INLINE_ACTION_BAR_SCOPE,
-                parameters = listOf(COMPOSER_DESCRIPTOR),
                 filters = listOf(
                     methodCall(
                         definingClass = canonicalPostInterfaceDescriptor,
@@ -470,16 +469,17 @@ private fun resolveInlineActionBarModels(
                     methodCall(smali = "Ljava/util/ArrayList;->add(Ljava/lang/Object;)Z"),
                 ),
                 custom = { method, _ ->
-                    method.hasInlineActionCollectionResultFlow(
-                        definingClass = canonicalPostInterfaceDescriptor,
-                        collectionType = canonicalPostInlineActionEntryField.type,
-                        elementType = inlineActionModels.inlineActionEntryDescriptor,
-                    )
+                    val params = method.parameterTypes.map(CharSequence::toString)
+                    (params == listOf(COMPOSER_DESCRIPTOR) || params == listOf(COMPOSER_DESCRIPTOR, "I")) &&
+                        method.hasInlineActionCollectionResultFlow(
+                            definingClass = canonicalPostInterfaceDescriptor,
+                            collectionType = canonicalPostInlineActionEntryField.type,
+                            elementType = inlineActionModels.inlineActionEntryDescriptor,
+                        )
                 },
             ).scopedMatchAllOrNull().orEmpty(),
             Fingerprint(
                 definingClass = INLINE_ACTION_BAR_SCOPE,
-                parameters = listOf(COMPOSER_DESCRIPTOR),
                 filters = listOf(
                     methodCall(
                         definingClass = anchors.contextualPostDescriptor,
@@ -489,10 +489,12 @@ private fun resolveInlineActionBarModels(
                     methodCall(smali = "Ljava/util/ArrayList;->add(Ljava/lang/Object;)Z"),
                 ),
                 custom = { method, _ ->
-                    method.hasInlineActionResultFlow(
-                        definingClass = anchors.contextualPostDescriptor,
-                        returnType = inlineActionModels.inlineActionEntryDescriptor,
-                    )
+                    val params = method.parameterTypes.map(CharSequence::toString)
+                    (params == listOf(COMPOSER_DESCRIPTOR) || params == listOf(COMPOSER_DESCRIPTOR, "I")) &&
+                        method.hasInlineActionResultFlow(
+                            definingClass = anchors.contextualPostDescriptor,
+                            returnType = inlineActionModels.inlineActionEntryDescriptor,
+                        )
                 },
             ).scopedMatchAllOrNull().orEmpty(),
         ).flatten()

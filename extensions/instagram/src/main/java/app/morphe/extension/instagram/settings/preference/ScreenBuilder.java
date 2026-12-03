@@ -349,10 +349,10 @@ public class ScreenBuilder {
             );
             addPreference(
                     helper.availableWhen(
-                            helper.listPreference(
-                                    str("piko_hidden_chats_taps"),
-                                    str("piko_hidden_chats_taps_desc"),
-                                    Settings.HIDDEN_CHATS_TAPS
+                            helper.buttonPreference(
+                                    str("piko_view_hidden_chats"),
+                                    "",
+                                    "view_hidden_chats"
                             ),
                             () -> SharedPref.getBooleanPref(Settings.HIDDEN_CHATS)
                     )
@@ -406,6 +406,15 @@ public class ScreenBuilder {
                             str("piko_view_stories_anonymously"),
                             "",
                             Settings.VIEW_STORIES_ANONYMOUSLY
+                    )
+            );
+        }
+        if (SettingsStatus.pauseReelsWatchHistory) {
+            addPreference(
+                    helper.switchPreference(
+                            str("piko_pause_reels_watch_history"),
+                            "",
+                            Settings.PAUSE_REELS_WATCH_HISTORY
                     )
             );
         }
@@ -574,14 +583,14 @@ public class ScreenBuilder {
                     Settings.LIMIT_FOLLOWING_FEED
             );
         }
-        if (SettingsStatus.disableDiscoverPeople) {
-            addPreference(
-                    helper.switchPreference(
-                            str("piko_disable_discover_people"),
-                            "",
-                            Settings.DISABLE_DISCOVER_PEOPLE
-                    )
-            );
+        if (SettingsStatus.disableDiscoverPeople || SettingsStatus.recommendedFlags) {
+            BooleanSetting setting = Settings.hideSuggestedAccounts();
+            SwitchPref hideSuggested = new SwitchPref(context);
+            hideSuggested.setKey(setting.key);
+            hideSuggested.setTitle(str("piko_disable_discover_people"));
+            // A framework default would be saved on first display and outlive this patch configuration.
+            hideSuggested.setChecked(setting.defaultValue);
+            addPreference(hideSuggested);
         }
         if (SettingsStatus.disableReelsScrolling) {
             addLockableSwitch(
@@ -613,19 +622,19 @@ public class ScreenBuilder {
         }
         if (SettingsStatus.hideLikes) {
             addPreference(
-                    helper.switchPreference(
+                    helper.multiSelectListPref(
                             str("piko_hide_likes"),
                             "",
-                            Settings.HIDE_LIKES
+                            Settings.HIDE_LIKE_BUTTON_SURFACES
                     )
             );
         }
         if (SettingsStatus.hideShareButton) {
             addPreference(
-                    helper.switchPreference(
+                    helper.multiSelectListPref(
                             str("piko_hide_share_button"),
                             "",
-                            Settings.HIDE_SHARE_BUTTON
+                            Settings.HIDE_SHARE_BUTTON_SURFACES
                     )
             );
         }
@@ -640,10 +649,10 @@ public class ScreenBuilder {
         }
         if (SettingsStatus.hideReshareButton) {
             addPreference(
-                    helper.switchPreference(
+                    helper.multiSelectListPref(
                             str("piko_hide_reshare_button"),
                             "",
-                            Settings.HIDE_RESHARE_BUTTON
+                            Settings.HIDE_RESHARE_BUTTON_SURFACES
                     )
             );
         }
@@ -858,6 +867,13 @@ public class ScreenBuilder {
                     str("piko_resume_reels_after_scrolling"),
                     str("piko_resume_reels_after_scrolling_desc"),
                     Settings.RESUME_REELS_AFTER_SCROLLING
+            ));
+        }
+        if (SettingsStatus.hideReelsCommentBar) {
+            addPreference(helper.switchPreference(
+                    str("piko_hide_reels_comment_bar"),
+                    str("piko_hide_reels_comment_bar_desc"),
+                    Settings.HIDE_REELS_COMMENT_BAR
             ));
         }
     }
@@ -1201,6 +1217,15 @@ public class ScreenBuilder {
                     )
             );
         }
+        if (SettingsStatus.disableStorySwipeUpReply) {
+            addPreference(
+                    helper.switchPreference(
+                            str("piko_disable_story_swipe_up_reply"),
+                            "",
+                            Settings.DISABLE_STORY_SWIPE_UP_REPLY
+                    )
+            );
+        }
         if (SettingsStatus.loopStory) {
             addPreference(
                     helper.switchPreference(
@@ -1300,7 +1325,7 @@ public class ScreenBuilder {
             );
         }
 
-        if (SettingsStatus.resumeReelsAfterScrolling){
+        if (SettingsStatus.resumeReelsAfterScrolling || SettingsStatus.hideReelsCommentBar) {
             addPreference(
                     helper.categoryPreference(
                             str("piko_navigation_tab_reels"),

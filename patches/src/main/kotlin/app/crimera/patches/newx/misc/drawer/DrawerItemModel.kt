@@ -7,6 +7,7 @@ import app.crimera.patches.common.requireExactlyOne
 import app.crimera.patches.newx.misc.inlineactions.provesParameterValue
 import app.crimera.patches.newx.misc.inlineactions.provesValueFromInstruction
 import app.crimera.patches.newx.misc.inlineactions.provesValueFromInstructionOnSourcePaths
+import app.crimera.patches.newx.misc.inlineactions.provesValueFromInstructions
 import app.crimera.patches.newx.misc.navbar.toSmaliDescriptor
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.patch.PatchException
@@ -56,6 +57,7 @@ import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodRefere
  * The model is absent on title-row releases; callers keep the title-row path in that case.
  */
 
+internal const val DRAWER_SCOPE = "Lcom/x/main/drawer/"
 private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
 private const val COMPOSER_DESCRIPTOR = "Landroidx/compose/runtime/Composer;"
 private const val FUNCTION0_DESCRIPTOR = "Lkotlin/jvm/functions/Function0;"
@@ -129,11 +131,12 @@ internal data class DrawerItemModel(
     }
 }
 
-/** Returns null on title-row releases, which have no item title mapper. */
-internal fun resolveDrawerItemModelOrNull(): DrawerItemModel? {
+/** Resolves the drawer item model and fails closed when no item title mapper is present. */
+internal fun requireDrawerItemModel(): DrawerItemModel {
     val profileTitleId = resourceId(ResourceType.STRING, PROFILE_TITLE_RESOURCE).toInt()
     val drawerClasses = buildList { classDefForEach { if (it.type.startsWith(DRAWER_SCOPE)) add(it) } }
     return resolveDrawerItemModel(drawerClasses, profileTitleId)
+        ?: throw PatchException("NewX drawer item title mapper was not found for $PROFILE_TITLE_RESOURCE")
 }
 
 /**
@@ -329,31 +332,50 @@ internal fun resolveDrawerItemModel(
             .distinctBy { it.toSmaliDescriptor() }
 
     // ANCHOR ROWS: title/icon/click renderer calls whose icon is the icon mapper's result.
+    val iconMapperDescriptor = iconMapperRef.toSmaliDescriptor()
+    val unanchoredIconMapperMethods = mutableListOf<String>()
     val anchorRowCalls =
         drawerMethods.flatMap { (_, method) ->
             val layout = CodeLayout(method.code())
             val code = layout.instructions
             val ordinals = mutableMapOf<String, Int>()
-            code.indices.mapNotNull { index ->
-                val instruction = code[index]
-                if (!instruction.isStaticInvoke()) return@mapNotNull null
-                val renderer = instruction.getReference<MethodReference>() ?: return@mapNotNull null
-                val ordinal = ordinals.getOrDefault(renderer.toSmaliDescriptor(), 0)
-                ordinals[renderer.toSmaliDescriptor()] = ordinal + 1
-                if (!renderer.isSnapshotRowRenderer()) return@mapNotNull null
-                if (instruction !is Instruction3rc || instruction.registerCount != renderer.parameterTypes.size) {
-                    return@mapNotNull null
+            var callsIconMapper = false
+            var hasSnapshotRowRangeCall = false
+            val methodAnchors =
+                code.indices.mapNotNull { index ->
+                    val instruction = code[index]
+                    if (!instruction.isStaticInvoke()) return@mapNotNull null
+                    val renderer = instruction.getReference<MethodReference>() ?: return@mapNotNull null
+                    if (renderer.toSmaliDescriptor() == iconMapperDescriptor) {
+                        callsIconMapper = true
+                    }
+                    val ordinal = ordinals.getOrDefault(renderer.toSmaliDescriptor(), 0)
+                    ordinals[renderer.toSmaliDescriptor()] = ordinal + 1
+                    if (!renderer.isSnapshotRowRenderer()) return@mapNotNull null
+                    if (instruction !is Instruction3rc || instruction.registerCount != renderer.parameterTypes.size) {
+                        return@mapNotNull null
+                    }
+                    hasSnapshotRowRangeCall = true
+                    val iconSlot = renderer.parameterTypes.indexOfFirst { it.startsWith(ICONS_DESCRIPTOR_PREFIX) }
+                    val source = layout.traceObjectSource(index, instruction.startRegister + iconSlot, method)
+                    val sourceCall = (source as? ObjectSource.Result)?.let { code[it.invokeIndex] }
+                        ?: return@mapNotNull null
+                    if (sourceCall.getReference<MethodReference>()?.toSmaliDescriptor() != iconMapperDescriptor) {
+                        return@mapNotNull null
+                    }
+                    DrawerItemRowCall(method.reference(), ordinal, renderer.toImmutableReference())
                 }
-                val iconSlot = renderer.parameterTypes.indexOfFirst { it.startsWith(ICONS_DESCRIPTOR_PREFIX) }
-                val source = layout.traceObjectSource(index, instruction.startRegister + iconSlot, method)
-                val sourceCall = (source as? ObjectSource.Result)?.let { code[it.invokeIndex] }
-                    ?: return@mapNotNull null
-                if (sourceCall.getReference<MethodReference>()?.toSmaliDescriptor() != iconMapperRef.toSmaliDescriptor()) {
-                    return@mapNotNull null
-                }
-                DrawerItemRowCall(method.reference(), ordinal, renderer.toImmutableReference())
+            if (callsIconMapper && hasSnapshotRowRangeCall && methodAnchors.isEmpty()) {
+                unanchoredIconMapperMethods += method.toSmaliDescriptor()
             }
+            methodAnchors
         }
+    if (unanchoredIconMapperMethods.isNotEmpty()) {
+        throw PatchException(
+            "NewX drawer method(s) call item icon mapper $iconMapperDescriptor and a snapshot row renderer " +
+                "without a proven anchor row: ${unanchoredIconMapperMethods.joinToString()}",
+        )
+    }
     if (anchorRowCalls.isEmpty()) {
         throw PatchException("NewX drawer has no title/icon/click row fed by the item icon mapper")
     }
@@ -559,8 +581,10 @@ private fun CodeLayout.isNullFallbackOf(
             fallback.opcode == Opcode.SGET_OBJECT &&
             (fallback as OneRegisterInstruction).registerA == register &&
             fallback.getReference<FieldReference>() != null
+    // The result and its fallback are one value: tracing from the fallback alone loses it in a loop,
+    // where the next pass reaches the join through the result again (12.45.1 footer rows).
     return isShape &&
-        method.provesValueFromInstructionOnSourcePaths(fallbackIndex, register, callIndex, targetRegister)
+        method.provesValueFromInstructions(listOf(moveIndex, fallbackIndex), register, callIndex, targetRegister)
 }
 
 /**

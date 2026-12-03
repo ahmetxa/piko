@@ -337,7 +337,7 @@ internal fun postOptionsFeedbackLookups(
     feedbackField: FieldReference,
     isMap: (String) -> Boolean,
 ): List<PostOptionsFeedbackLookup> {
-    val code = method.instructions.toList()
+    val code = method.implementation?.instructions?.toList() ?: return emptyList()
     return code.indices.mapNotNull { fieldIndex ->
         val read = code[fieldIndex] as? TwoRegisterInstruction ?: return@mapNotNull null
         if (read.opcode != Opcode.IGET_OBJECT ||
@@ -375,11 +375,7 @@ private fun injectLabelsAndIcons(contributions: List<PostOptionContribution>) {
                             reference = feedbackField,
                         ),
                     ),
-                // The custom block can run before the field filter, so skip abstract and native methods.
-                custom = { method, _ ->
-                    method.implementation != null &&
-                        postOptionsFeedbackLookups(method, feedbackField, isMap).size == 1
-                },
+                custom = { method, _ -> postOptionsFeedbackLookups(method, feedbackField, isMap).size == 1 },
             )
     val originalRenderer = requireSingleMatch(
         "NewX post-options label renderer",

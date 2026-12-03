@@ -1,7 +1,6 @@
 package app.crimera.patches.newx.misc.serverlogging
 
 import app.crimera.patches.newx.utils.unsupportedOnMount
-import app.crimera.patches.common.scopedMatchAllOrNull
 import app.crimera.patches.newx.misc.extension.newXExtensionPatch
 import app.crimera.patches.newx.settings.Categories
 import app.crimera.patches.newx.settings.Groups
@@ -13,6 +12,7 @@ import app.crimera.patches.settings.toggle
 import app.crimera.patches.newx.utils.Constants.COMPATIBILITY_NEW_X
 import app.crimera.patches.newx.utils.Constants.EXTENSION_PACKAGE
 import app.crimera.patches.common.requireExactlyOne
+import app.crimera.bytecode.RegisterLimit
 import app.crimera.bytecode.insertHook
 import app.crimera.bytecode.methodReference
 import app.morphe.patcher.Fingerprint
@@ -21,31 +21,15 @@ import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.string
-import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import app.morphe.patcher.util.getReference
 import app.morphe.patcher.util.p0Register
-import com.android.tools.smali.dexlib2.builder.BuilderOffsetInstruction
 import com.android.tools.smali.dexlib2.Opcode
-import com.android.tools.smali.dexlib2.iface.instruction.Instruction
-import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
-import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
-import com.android.tools.smali.dexlib2.iface.reference.FieldReference
-import com.android.tools.smali.dexlib2.iface.reference.StringReference
-import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.StringReference
 
 private const val ERROR_PACKAGE = "Lcom/x/repositories/errors/"
-private const val COMPOSER_SCOPE = "Lcom/x/composer/"
-private const val COMPOSER_WORK_SCOPE = "Lcom/x/composer/work/"
-private const val EXCEPTION_DESCRIPTOR = "Ljava/lang/Exception;"
 private const val OBJECT_DESCRIPTOR = "Ljava/lang/Object;"
-private const val FUNCTION_1_DESCRIPTOR = "Lkotlin/jvm/functions/Function1;"
-private const val FUNCTION_2_DESCRIPTOR = "Lkotlin/jvm/functions/Function2;"
-private const val CONTINUATION_DESCRIPTOR =
-    "Lkotlin/coroutines/jvm/internal/ContinuationImpl;"
 private const val POST_FAILURE_FIELD_NAME = "POST_FAILURE"
-private const val POST_SUCCESS_FIELD_NAME = "POST_SUCCESS"
-private const val POST_OPERATION_FIELD_NAME = "Post"
 private const val LIST_DESCRIPTOR = "Ljava/util/List;"
 private const val INTEGER_DESCRIPTOR = "Ljava/lang/Integer;"
 private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
@@ -54,103 +38,35 @@ private const val SERVER_ERROR_HANDLER_DESCRIPTOR =
     "$EXTENSION_PACKAGE/settings/ServerLogExportAction;"
 private const val LOGGER_DESCRIPTOR = "$EXTENSION_PACKAGE/settings/NewXLogger;"
 
-private object SubmitWorkHandlerFingerprint : Fingerprint(
-    definingClass = COMPOSER_WORK_SCOPE,
-    returnType = OBJECT_DESCRIPTOR,
-    // newx-resolver-lint: allow rigid-signature because SubmitWorkHandler only exists up to 12.45 and its ABI is frozen; 12.46+ resolves the upload runner semantically
-    parameters = listOf(
-        "L",
-        "L",
-        FUNCTION_2_DESCRIPTOR,
-        FUNCTION_2_DESCRIPTOR,
-        FUNCTION_1_DESCRIPTOR,
-        "Z",
-        "I",
-        CONTINUATION_DESCRIPTOR,
-    ),
+private object UploadV2SubmitFailureFingerprint : Fingerprint(
+    returnType = "V",
+    isStatic = false,
+    parameters = listOf("L", THROWABLE_DESCRIPTOR),
     filters = listOf(
-        string("SubmitWorkHandler"),
-        // Failure result throwable.
-        fieldAccess(opcode = Opcode.IGET_OBJECT, type = THROWABLE_DESCRIPTOR),
+        string("validated_network"),
+        fieldAccess(opcode = Opcode.SGET_OBJECT, name = "SUBMIT"),
+        fieldAccess(opcode = Opcode.SGET_OBJECT, name = "FAILURE"),
         fieldAccess(opcode = Opcode.SGET_OBJECT, name = POST_FAILURE_FIELD_NAME),
     ),
+    custom = { method, _ ->
+        method.parameterTypes.firstOrNull()?.toString()?.startsWith("Lcom/x/models/drafts/") == true
+    },
 )
 
-private object UploadJobRunnerFailureFingerprint : Fingerprint(
-    definingClass = COMPOSER_SCOPE,
-    returnType = OBJECT_DESCRIPTOR,
-    strings = listOf("run: failed step="),
-)
-
-internal data class RegisterLocation(
-    val index: Int,
-    val register: Int,
-    val branchTargetIndex: Int,
-)
-
-/**
- * Selects the failure operation comparison from the `Post` comparisons after POST_FAILURE.
- *
- * Through 12.28 the POST_SUCCESS event is in the same method and bounds the failure comparison.
- * 12.29 delegates success logging to the upload submit step, so the failure comparison is the first
- * of the two comparisons, bounded by the success operation that gates the delegated call.
- */
-internal fun selectSubmitFailureOperation(
-    laterOperationCandidates: List<RegisterLocation>,
-    successEventIndex: Int?,
-): RegisterLocation {
-    if (successEventIndex != null) {
-        val bounded =
-            laterOperationCandidates.filter { candidate ->
-                candidate.index < successEventIndex && candidate.branchTargetIndex < successEventIndex
-            }
-        return requireExactlyOne(
-            "NewX failure operation register between POST_FAILURE and POST_SUCCESS",
-            bounded,
-        )
-    }
-    if (laterOperationCandidates.size != 2) {
-        throw PatchException(
-            "Expected failure and success NewX post-operation comparisons after POST_FAILURE, " +
-                "found ${laterOperationCandidates.size}: all=$laterOperationCandidates",
-        )
-    }
-    val successOperationIndex = laterOperationCandidates.maxOf { candidate -> candidate.index }
-    val failureOperation =
-        requireExactlyOne(
-            "NewX failure operation comparison",
-            laterOperationCandidates.filter { candidate -> candidate.index < successOperationIndex },
-        )
-    if (failureOperation.branchTargetIndex >= successOperationIndex) {
-        throw PatchException(
-            "NewX failure operation is not bounded by the success operation: " +
-                "failure=$failureOperation, successIndex=$successOperationIndex",
-        )
-    }
-    return failureOperation
-}
-
-private data class ThrowableRead(
-    val index: Int,
-    val register: Int,
-    val field: FieldReference,
-)
+private const val EXCEPTION_DESCRIPTOR = "Ljava/lang/Exception;"
 
 private data class ServerErrorConstructor(
     val className: String,
-    val parameterTypes: List<String>,
     val marker: String,
 )
 
 private val SERVER_ERROR_CONSTRUCTORS = listOf(
     ServerErrorConstructor(
         className = "XErrors",
-        parameterTypes = listOf(LIST_DESCRIPTOR, STRING_DESCRIPTOR),
         marker = "XErrors(errors=",
     ),
     ServerErrorConstructor(
         className = "HttpException",
-        parameterTypes = listOf("I", INTEGER_DESCRIPTOR, STRING_DESCRIPTOR, STRING_DESCRIPTOR),
         marker = "HttpException(code=",
     ),
 )
@@ -204,14 +120,16 @@ private fun patchServerErrorConstructors() {
 
         val constructors = errorClass.methods.filter { method ->
             method.name == "<init>" &&
-                method.parameterTypes.map { type -> type.toString() } == target.parameterTypes
+                method.implementation?.instructions?.any { instruction ->
+                    (instruction.opcode == Opcode.INVOKE_DIRECT ||
+                        instruction.opcode == Opcode.INVOKE_DIRECT_RANGE) &&
+                        instruction.getReference<MethodReference>()?.let { reference ->
+                            reference.definingClass == EXCEPTION_DESCRIPTOR && reference.name == "<init>"
+                        } == true
+                } == true
         }
-        if (constructors.size != 1) {
-            throw PatchException(
-                "Expected one NewX ${target.className} constructor, found " +
-                    "${constructors.size}: ${constructors.joinToString()}",
-            )
-        }
+        val constructor =
+            requireExactlyOne("NewX ${target.className} constructor", constructors) { it.toString() }
 
         val toStringMethods = errorClass.methods.filter { method ->
             method.name == "toString" &&
@@ -236,7 +154,6 @@ private fun patchServerErrorConstructors() {
             )
         }
 
-        val constructor = constructors.single()
         val implementation = constructor.implementation
             ?: throw PatchException("NewX ${target.className} constructor has no implementation")
         val returnIndices = implementation.instructions.mapIndexedNotNull { index, instruction ->
@@ -261,221 +178,30 @@ private fun patchServerErrorConstructors() {
 }
 
 private fun patchSubmitFailureHandler() {
-    val matches = SubmitWorkHandlerFingerprint.scopedMatchAllOrNull().orEmpty()
-    if (matches.isEmpty()) {
-        patchUploadRunnerFailureMapper()
-        return
-    }
-    if (matches.size != 1) {
-        throw PatchException(
-            "Expected one NewX submit work handler, found ${matches.size}: " +
-                matches.joinToString { "${it.originalClassDef.type}->${it.originalMethod}" },
-        )
-    }
-    patchSubmitFailureMethod(matches.single().method)
-}
-
-/**
- * 12.46 replaced SubmitWorkHandler with the post-upload job runner. Every failed step converts its
- * Throwable into the upload error model through one static mapper `(Throwable, step) -> error`; the
- * runner's failed-step handler takes `(post, error, step, continuation)`, which pins both types.
- * Capturing at the mapper's entry records each failure with the step it happened in.
- */
-private fun patchUploadRunnerFailureMapper() {
-    val failureHandler =
+    val match =
         requireExactlyOne(
-            label = "NewX post-upload failed-step handler",
-            candidates = UploadJobRunnerFailureFingerprint.scopedMatchAllOrNull().orEmpty(),
+            label = "NewX upload v2 submit failure handler",
+            candidates = UploadV2SubmitFailureFingerprint.matchAllOrNull().orEmpty(),
         )
-    val parameters = failureHandler.originalMethod.parameterTypes.map(CharSequence::toString)
-    if (parameters.size != 4 || parameters[3] != CONTINUATION_DESCRIPTOR) {
-        throw PatchException("Unexpected NewX post-upload failed-step handler shape: ${failureHandler.originalMethod}")
-    }
-    val errorType = parameters[1]
-    val stepType = parameters[2]
-    val mapperReference =
-        requireExactlyOne(
-            label = "NewX post-upload failure mapper ($THROWABLE_DESCRIPTOR, $stepType) -> $errorType",
-            candidates = failureHandler.originalClassDef.methods.flatMap { method ->
-                method.implementation?.instructions?.mapNotNull { instruction ->
-                    if (instruction.opcode != Opcode.INVOKE_STATIC && instruction.opcode != Opcode.INVOKE_STATIC_RANGE) {
-                        return@mapNotNull null
-                    }
-                    instruction.getReference<MethodReference>()?.takeIf { reference ->
-                        reference.returnType == errorType &&
-                            reference.parameterTypes.map(CharSequence::toString) == listOf(THROWABLE_DESCRIPTOR, stepType)
-                    }
-                }.orEmpty()
-            }.distinctBy(MethodReference::toString),
-        )
-    val mapper =
-        requireExactlyOne(
-            label = "NewX post-upload failure mapper definition $mapperReference",
-            candidates = mutableClassDefBy(mapperReference.definingClass).methods.filter { method ->
-                method.name == mapperReference.name &&
-                    method.returnType == mapperReference.returnType &&
-                    method.parameterTypes.map(CharSequence::toString) ==
-                    mapperReference.parameterTypes.map(CharSequence::toString)
-            },
-        )
-    if (!AccessFlags.STATIC.isSet(mapper.accessFlags) || mapper.implementation == null) {
-        throw PatchException("NewX post-upload failure mapper is not a static method with code: $mapper")
-    }
-    mapper.insertHook(0, relocateBranchTargets = false) {
-        invokeStatic(
-            methodReference(
-                "$LOGGER_DESCRIPTOR->captureSubmitFailure(${THROWABLE_DESCRIPTOR}Ljava/lang/Object;)V",
-            ),
-            mapper.p0Register,
-            mapper.p0Register + 1,
-        )
-    }
-}
-
-private fun patchSubmitFailureMethod(method: MutableMethod) {
-    val implementation = method.implementation
-        ?: throw PatchException("NewX submit work handler has no implementation: $method")
-    val instructions = implementation.instructions
-    val throwableReads = instructions.mapIndexedNotNull { index, instruction ->
-        val field = instruction.getReference<FieldReference>() ?: return@mapIndexedNotNull null
-        if (instruction.opcode != Opcode.IGET_OBJECT ||
-            field.type != THROWABLE_DESCRIPTOR
-        ) {
-            return@mapIndexedNotNull null
-        }
-        val oneRegisterInstruction = instruction as? OneRegisterInstruction
-            ?: throw PatchException("NewX submit failure throwable read has no destination: $method")
-        ThrowableRead(index, oneRegisterInstruction.registerA, field)
-    }
-    if (throwableReads.size != 1) {
-        throw PatchException(
-            "Expected one NewX submit failure throwable read, found " +
-                "${throwableReads.size}: ${throwableReads.joinToString()}",
-        )
-    }
-
-    val failureEventFields = findEventFields(instructions, POST_FAILURE_FIELD_NAME)
-    val throwableRead = throwableReads.single()
-    val resultFailureField = throwableRead.field
-    if (!resultFailureField.definingClass.isObjectDescriptor()) {
-        throw PatchException(
-            "NewX submit failure result owner is not an object descriptor: $resultFailureField",
-        )
-    }
-    val failureEventCandidates = failureEventFields.filter { event ->
-        event.index > throwableRead.index
-    }
-    if (failureEventCandidates.size != 1) {
-        throw PatchException(
-                "Expected one final NewX POST_FAILURE event after throwable read, found " +
-                "${failureEventCandidates.size}: all=$failureEventFields, " +
-                "throwableRead=${throwableRead.index}",
-        )
-    }
-    val failureEvent = failureEventCandidates.single()
-    val failureEventIndex = failureEvent.index
-    val operationCandidates = instructions.mapIndexedNotNull { index, instruction ->
-        findPostOperationRegister(instructions, index, instruction)
-    }
-    val laterOperationCandidates = operationCandidates.filter { candidate ->
-        candidate.index > failureEventIndex
-    }
-    val successEventFields = findEventFields(instructions, POST_SUCCESS_FIELD_NAME)
-    val successEventIndex =
-        when (successEventFields.size) {
-            1 -> {
-                val successEvent = requireExactlyOne("NewX POST_SUCCESS event", successEventFields)
-                if (
-                    failureEvent.field.definingClass !=
-                        successEvent.field.definingClass ||
-                        failureEvent.field.type != successEvent.field.type
-                ) {
-                    throw PatchException(
-                        "NewX submit events use different enum types: " +
-                            "POST_FAILURE=${failureEvent.field}, POST_SUCCESS=${successEvent.field}",
-                    )
+    val method = match.method
+    val throwableRegister = method.p0Register + 2
+    method.insertHook(0, relocateBranchTargets = false) {
+        val operationRegister = scratchRegister(RegisterLimit.FOUR_BIT)
+        val capturedThrowable =
+            if (throwableRegister in 0..15) {
+                throwableRegister
+            } else {
+                scratchRegister(RegisterLimit.FOUR_BIT).also {
+                    move(it, throwableRegister, THROWABLE_DESCRIPTOR)
                 }
-                if (failureEventIndex >= successEvent.index) {
-                    throw PatchException(
-                        "NewX submit event order is invalid: " +
-                            "POST_FAILURE@$failureEventIndex, POST_SUCCESS@${successEvent.index}",
-                    )
-                }
-                successEvent.index
             }
-            0 -> null
-            else ->
-                throw PatchException(
-                    "Expected at most one NewX POST_SUCCESS event, found " +
-                        "${successEventFields.size}: ${successEventFields.joinToString()}",
-                )
-        }
-    val failureOperation = selectSubmitFailureOperation(laterOperationCandidates, successEventIndex)
-    val operationRegister = failureOperation.register
-    if (throwableRead.register !in 0..15 || operationRegister !in 0..15) {
-        throw PatchException(
-            "NewX submit failure registers do not fit invoke: " +
-                "throwable=v${throwableRead.register}, operation=v$operationRegister",
-        )
-    }
-    if (throwableRead.register == operationRegister) {
-        throw PatchException(
-            "NewX submit failure throwable and operation share v${throwableRead.register}",
-        )
-    }
-
-    // Both registers were validated to fit `invoke-static`, so the typed call keeps the exact
-    // registers the scan resolved instead of allocating scratch ones.
-    method.insertHook(throwableRead.index + 1, relocateBranchTargets = false) {
+        constString(operationRegister, "SUBMIT")
         invokeStatic(
             methodReference(
-                "$LOGGER_DESCRIPTOR->captureSubmitFailure(${THROWABLE_DESCRIPTOR}Ljava/lang/Object;)V",
+                "$LOGGER_DESCRIPTOR->captureSubmitFailure(${THROWABLE_DESCRIPTOR}$OBJECT_DESCRIPTOR)V",
             ),
-            throwableRead.register,
+            capturedThrowable,
             operationRegister,
         )
     }
 }
-
-private data class EventField(
-    val index: Int,
-    val field: FieldReference,
-)
-
-private fun findEventFields(
-    instructions: List<Instruction>,
-    eventName: String,
-): List<EventField> = instructions.mapIndexedNotNull { index, instruction ->
-    if (instruction.opcode != Opcode.SGET_OBJECT) return@mapIndexedNotNull null
-    val field = instruction.getReference<FieldReference>() ?: return@mapIndexedNotNull null
-    EventField(index, field).takeIf { field.name == eventName }
-}
-
-private fun findPostOperationRegister(
-    instructions: List<Instruction>,
-    index: Int,
-    instruction: Instruction,
-): RegisterLocation? {
-    if (instruction.opcode != Opcode.SGET_OBJECT) return null
-    val field = instruction.getReference<FieldReference>() ?: return null
-    if (field.name != POST_OPERATION_FIELD_NAME) return null
-    if (field.type != field.definingClass) return null
-
-    val sget = instruction as? OneRegisterInstruction
-        ?: throw PatchException("NewX submit operation read has no destination at $index")
-    val comparison = instructions.getOrNull(index + 1)
-    if (comparison?.opcode != Opcode.IF_NE) return null
-    val ifInstruction = comparison as? TwoRegisterInstruction
-        ?: throw PatchException("NewX submit operation comparison has no registers at $index")
-    val operationRegister = when (sget.registerA) {
-        ifInstruction.registerA -> ifInstruction.registerB
-        ifInstruction.registerB -> ifInstruction.registerA
-        else -> return null
-    }
-    val branchTargetIndex =
-        (comparison as? BuilderOffsetInstruction)?.target?.location?.index
-            ?: throw PatchException("NewX submit operation comparison has no branch target at $index")
-    return RegisterLocation(index, operationRegister, branchTargetIndex)
-}
-
-private fun String.isObjectDescriptor(): Boolean = startsWith("L") && endsWith(';')

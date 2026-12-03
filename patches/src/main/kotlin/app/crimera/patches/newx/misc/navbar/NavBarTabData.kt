@@ -385,20 +385,38 @@ private val MERGED_LAMBDA_CONSTRUCTOR_PARAMETERS =
 internal fun resolveNavBarItemContent(tabData: NewXNavBarTabData): NavBarItemContentTarget {
     // The content class calls the item renderer, so both are found from the renderer calls.
     val rendererCalls =
-        Fingerprint(
-            filters = listOf(
-                methodCall(
-                    parameters = listOf(
-                        ICONS_DESCRIPTOR_PREFIX,
-                        STRING_DESCRIPTOR,
-                        tabData.tabDataValueType,
-                        COMPOSER_DESCRIPTOR,
-                        "I",
-                    ),
-                    returnType = "V",
-                ),
+        listOf(
+            listOf(
+                ICONS_DESCRIPTOR_PREFIX,
+                STRING_DESCRIPTOR,
+                tabData.tabDataValueType,
+                COMPOSER_DESCRIPTOR,
+                "I",
             ),
-        ).matchAll()
+            listOf(
+                ICONS_DESCRIPTOR_PREFIX,
+                STRING_DESCRIPTOR,
+                tabData.tabDataValueType,
+                "J",
+                COMPOSER_DESCRIPTOR,
+                "I",
+            ),
+        ).flatMap { parameters ->
+            Fingerprint(
+                filters = listOf(
+                    methodCall(
+                        parameters = parameters,
+                        returnType = "V",
+                    ),
+                ),
+            ).matchAllOrNull().orEmpty()
+        }.distinctBy { match ->
+            Triple(
+                match.originalClassDef.type,
+                match.originalMethod.toString(),
+                match.instructionMatches.first().index,
+            )
+        }
     val rendererCandidates =
         rendererCalls.map { match ->
             val reference = match.instructionMatches.first().getInstruction<ReferenceInstruction>()
@@ -513,12 +531,17 @@ internal fun resolveNavBarItemContent(tabData: NewXNavBarTabData): NavBarItemCon
         }
     val rendererCallIndex =
         requireExactlyOne("NewX navigation bar item renderer call", rendererCallIndices) { it.toString() }
-    val rendererCall =
-        consumerMethod.instructions.getOrNull(rendererCallIndex) as? Instruction35c
-            ?: throw PatchException("NewX navigation bar item renderer call is not a 5-register invoke")
-    val iconRegister = rendererCall.registerC
-    val labelRegister = rendererCall.registerD
-    val tabDataValueRegister = rendererCall.registerE
+    val rendererCall = consumerMethod.instructions.getOrNull(rendererCallIndex)
+    val callRegisters = when (rendererCall) {
+        is Instruction35c, is Instruction3rc -> rendererCall.registersUsed
+        else -> throw PatchException("NewX navigation bar item renderer call is not an invoke: $rendererCall")
+    }
+    if (callRegisters.size < 3) {
+        throw PatchException("NewX navigation bar item renderer call passes ${callRegisters.size} registers, expected 3+")
+    }
+    val iconRegister = callRegisters[0]
+    val labelRegister = callRegisters[1]
+    val tabDataValueRegister = callRegisters[2]
 
     return NavBarItemContentTarget(
         method = consumerMethod,

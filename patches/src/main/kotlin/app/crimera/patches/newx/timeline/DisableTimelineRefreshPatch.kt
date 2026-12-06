@@ -142,6 +142,24 @@ private object NewXHomeTitleTapRefreshFingerprint : Fingerprint(
         ),
 )
 
+// 12.49.0 graduated the double-tap title refresh window unconditionally without the rollout switch.
+private object NewXHomeTitleTapWindowFingerprint : Fingerprint(
+    definingClass = HOME_TABBED_PACKAGE,
+    returnType = "V",
+    filters =
+        listOf(
+            methodCall(definingClass = "Lkotlin/time/TimeSource\$WithComparableMarks;"),
+            fieldAccess(
+                opcode = Opcode.IGET_OBJECT,
+                type = COMPARABLE_TIME_MARK_DESCRIPTOR,
+            ),
+            fieldAccess(
+                opcode = Opcode.IPUT_OBJECT,
+                type = COMPARABLE_TIME_MARK_DESCRIPTOR,
+            ),
+        ),
+)
+
 /**
  * The Back-to-For-You handler and its analytics disappeared when explicit double taps gained
  * their own timing window. Foreground refresh still uses the timeout in the URT refresh policy.
@@ -154,9 +172,13 @@ private fun requireReplacedHomeBackRefresh() {
                 backRefreshAnalytics.joinToString { it.originalMethod.toString() },
         )
     }
+    val titleTapMatches =
+        NewXHomeTitleTapRefreshFingerprint.scopedMatchAllOrNull().orEmpty().ifEmpty {
+            NewXHomeTitleTapWindowFingerprint.scopedMatchAll()
+        }
     val titleTap = requireExactlyOne(
         "NewX home title-tap refresh handler",
-        NewXHomeTitleTapRefreshFingerprint.scopedMatchAll().map { it.originalMethod },
+        titleTapMatches.map { it.originalMethod },
     )
     val titleTapCode = titleTap.implementation?.instructions?.toList().orEmpty()
     val tapWindowField = requireExactlyOne(

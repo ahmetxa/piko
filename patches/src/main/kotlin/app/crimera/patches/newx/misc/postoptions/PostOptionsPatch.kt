@@ -57,6 +57,7 @@ private const val NEWX_UTILS = "Lapp/morphe/extension/newx/utils/NewXUtils;"
 private const val OBJECT_DESCRIPTOR = "Ljava/lang/Object;"
 private const val LIST_DESCRIPTOR = "Ljava/util/List;"
 private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
+private const val COMPOSER_DESCRIPTOR = "Landroidx/compose/runtime/Composer;"
 private const val ADD_OPTION_SIGNATURE = "addOption($LIST_DESCRIPTOR)$LIST_DESCRIPTOR"
 private const val LABEL_FOR_SIGNATURE = "labelFor($OBJECT_DESCRIPTOR$OBJECT_DESCRIPTOR)$STRING_DESCRIPTOR"
 private const val USES_ICON_SIGNATURE = "usesIcon($OBJECT_DESCRIPTOR)Z"
@@ -470,7 +471,7 @@ private fun injectLabelsAndIcons(contributions: List<PostOptionContribution>) {
 
     val iconFields = contributions.associateWith { resolveIconField(it.iconResourceName, iconType) }
 
-    fun app.crimera.bytecode.Block.emitIconRewrites() {
+    fun app.crimera.bytecode.Block.emitIconRewrites(targetRegister: Int = iconResultRegister) {
         // The icon checks share the reserved byte register; if-eqz and move-result both encode it.
         contributions.forEachIndexed { index, contribution ->
             if (index > 0) label(iconContinuationLabel(index))
@@ -487,7 +488,7 @@ private fun injectLabelsAndIcons(contributions: List<PostOptionContribution>) {
                     Target.Local(iconContinuationLabel(index + 1))
                 },
             )
-            sget(iconResultRegister, iconFields.getValue(contribution))
+            sget(targetRegister, iconFields.getValue(contribution))
         }
     }
 
@@ -506,33 +507,93 @@ private fun injectLabelsAndIcons(contributions: List<PostOptionContribution>) {
         }
     } else {
         val lastIconAssignmentIndex = afterLookup.maxOf(IconAssignment::index)
-        val sheetRowCallIndex =
-            requireExactlyOne(
-                label = "NewX post-options sheet row constructor call",
-                candidates =
+        val sheetRowConstructorCalls =
+            renderer.method.instructions.withIndex().mapNotNull { (index, instruction) ->
+                if (index <= lastIconAssignmentIndex) return@mapNotNull null
+                if (instruction.opcode !in setOf(Opcode.INVOKE_DIRECT, Opcode.INVOKE_DIRECT_RANGE)) {
+                    return@mapNotNull null
+                }
+                val reference = instruction.getReference<MethodReference>() ?: return@mapNotNull null
+                val parameters = reference.parameterTypes.map(CharSequence::toString)
+                index.takeIf {
+                    reference.name == "<init>" &&
+                        parameters.take(3) == listOf(OBJECT_DESCRIPTOR, iconType, STRING_DESCRIPTOR) &&
+                        iconResultRegister in instruction.registersUsed
+                }
+            }
+        val (iconHookIndex, targetIconRegister, hookExcludedRegisters) =
+            if (sheetRowConstructorCalls.isNotEmpty()) {
+                val callIndex = requireExactlyOne(
+                    label = "NewX post-options sheet row constructor call",
+                    candidates = sheetRowConstructorCalls,
+                )
+                Triple(
+                    callIndex,
+                    iconResultRegister,
+                    (renderer.method.instructions[callIndex].registersUsed +
+                        listOf(actionRegister, iconResultRegister)).distinct(),
+                )
+            } else {
+                // 12.49.0+ passes the resolved icon straight into a static XDS row composable.
+                val actionOrigin = renderer.method.registerOriginAt(lookup.callIndex, actionRegister)
+                    ?: throw PatchException(
+                        "NewX post-options action v$actionRegister has no single proven source at the feedback lookup",
+                    )
+                val rowComposableCalls =
                     renderer.method.instructions.withIndex().mapNotNull { (index, instruction) ->
                         if (index <= lastIconAssignmentIndex) return@mapNotNull null
-                        if (instruction.opcode !in setOf(Opcode.INVOKE_DIRECT, Opcode.INVOKE_DIRECT_RANGE)) {
+                        if (instruction.opcode !in setOf(Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE)) {
                             return@mapNotNull null
                         }
                         val reference = instruction.getReference<MethodReference>() ?: return@mapNotNull null
+                        if (reference.returnType != "V") return@mapNotNull null
                         val parameters = reference.parameterTypes.map(CharSequence::toString)
-                        index.takeIf {
-                            reference.name == "<init>" &&
-                                parameters.take(3) == listOf(OBJECT_DESCRIPTOR, iconType, STRING_DESCRIPTOR) &&
-                                iconResultRegister in instruction.registersUsed
+                        if (STRING_DESCRIPTOR !in parameters ||
+                            COMPOSER_DESCRIPTOR !in parameters ||
+                            parameters.count { it == iconType } != 1
+                        ) {
+                            return@mapNotNull null
                         }
-                    },
-            )
+                        val iconSlot = parameters.indexOf(iconType)
+                        val iconArgRegister = instruction.parameterSlotRegisters(reference)?.getOrNull(iconSlot)
+                            ?: return@mapNotNull null
+                        if (!afterLookup.all { assignment ->
+                                renderer.method.provesValueFromInstructionOnSourcePaths(
+                                    assignment.index,
+                                    iconResultRegister,
+                                    index,
+                                    iconArgRegister,
+                                )
+                            }
+                        ) {
+                            return@mapNotNull null
+                        }
+                        if (!renderer.method.originProvesRegister(actionOrigin, actionRegister, index, actionRegister)) {
+                            return@mapNotNull null
+                        }
+                        index to iconArgRegister
+                    }
+                val (callIndex, iconArgRegister) = requireExactlyOne(
+                    label = "NewX post-options sheet row composable call",
+                    candidates = rowComposableCalls,
+                )
+                if (iconArgRegister > 255) {
+                    throw PatchException("NewX post-options row icon register v$iconArgRegister exceeds 8-bit sget limit")
+                }
+                Triple(
+                    callIndex,
+                    iconArgRegister,
+                    (renderer.method.instructions[callIndex].registersUsed +
+                        listOf(actionRegister, iconArgRegister)).distinct(),
+                )
+            }
         // Insert the icon hook first so the label hook index stays valid.
         renderer.method.insertHook(
-            index = sheetRowCallIndex,
-            excludedRegisters =
-                (renderer.method.instructions[sheetRowCallIndex].registersUsed +
-                    listOf(actionRegister, iconResultRegister)).distinct(),
+            index = iconHookIndex,
+            excludedRegisters = hookExcludedRegisters,
             relocateBranchTargets = true,
         ) {
-            emitIconRewrites()
+            emitIconRewrites(targetIconRegister)
         }
         renderer.method.insertHook(
             index = labelHookIndex,

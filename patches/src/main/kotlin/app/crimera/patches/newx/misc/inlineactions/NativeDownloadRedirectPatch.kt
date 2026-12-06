@@ -596,10 +596,166 @@ internal fun resolveVideoTabPostTuple(
             }
         }
     }
-    return requireExactlyOne(
-        "NewX video-tab post source on watermarked download path in $method",
-        candidatePaths,
+    if (candidatePaths.isNotEmpty()) {
+        return requireExactlyOne(
+            "NewX video-tab post source on watermarked download path in $method",
+            candidatePaths,
+        )
+    }
+
+    // 12.49.0+ extracted the download handler (q0->g) from the ProgressEvent dispatcher (q0->j),
+    // passing the resolved CanonicalPost as a parameter directly into the metadata call.
+    return resolveSplitVideoTabPostTuple(
+        method = method,
+        instanceFields = instanceFields,
+        postDescriptor = postDescriptor,
+        postResultField = postResultField,
+        postMetadataCalls = postMetadataCalls,
+        classFor = classFor,
     )
+}
+
+private fun resolveSplitVideoTabPostTuple(
+    method: Method,
+    instanceFields: List<Field>,
+    postDescriptor: String,
+    postResultField: FieldReference,
+    postMetadataCalls: List<Pair<Int, MethodReference>>,
+    classFor: (String) -> ClassDef?,
+): ResolvedVideoTabPostTuple {
+    val parameterDescriptors = method.parameterTypes.map(CharSequence::toString)
+    val receiverOffset = if (AccessFlags.STATIC.isSet(method.accessFlags)) 0 else 1
+    val paramRegisterBase = (method.implementation?.registerCount
+        ?: throw PatchException("NewX video-tab handler has no implementation: $method")) -
+        parameterDescriptors.sumOf { if (it == "J" || it == "D") 2 else 1 } - receiverOffset
+    val parameterRegisters = parameterDescriptors.runningFold(paramRegisterBase + receiverOffset) { reg, type ->
+        reg + if (type == "J" || type == "D") 2 else 1
+    }
+    val metadataParamMatches = postMetadataCalls.flatMap { (metadataCallIndex, metadataCall) ->
+        val metadataPostType = metadataCall.parameterTypes[1].toString()
+        val metadataPostRegister = method.implementation!!.instructions.toList()[metadataCallIndex]
+            .registersUsed.getOrNull(1) ?: return@flatMap emptyList()
+        parameterDescriptors.indices.mapNotNull { paramIndex ->
+            if (parameterDescriptors[paramIndex] != metadataPostType) return@mapNotNull null
+            if (!method.provesParameterValue(metadataCallIndex, metadataPostRegister, parameterRegisters[paramIndex])) {
+                return@mapNotNull null
+            }
+            Triple(metadataCallIndex, metadataCall, paramIndex)
+        }
+    }
+    val (_, metadataCall, postParamIndex) = requireExactlyOne(
+        "NewX split video-tab canonical post parameter in $method",
+        metadataParamMatches,
+    )
+    val metadataPostType = metadataCall.parameterTypes[1].toString()
+    val ownerClass = classFor(method.definingClass)
+        ?: throw PatchException("Missing NewX video-tab owner class ${method.definingClass}")
+    val methodDescriptor =
+        "${method.definingClass}->${method.name}(${method.parameterTypes.joinToString("")})${method.returnType}"
+
+    val tuples = instanceFields.mapNotNull { containerField ->
+        if (!containerField.type.startsWith("L")) return@mapNotNull null
+        val wrapperClass = classFor(containerField.type) ?: return@mapNotNull null
+        val wrapperToString = requireAtMostOne(
+            "ProgressEvent formatter in ${containerField.type}",
+            wrapperClass.methods.filter { candidate ->
+                candidate.name == "toString" && candidate.parameterTypes.isEmpty() &&
+                    candidate.returnType == STRING_DESCRIPTOR &&
+                    candidate.implementation?.instructions?.any { instruction ->
+                        instruction.getReference<StringReference>()?.string == "ProgressEvent(event="
+                    } == true &&
+                    candidate.implementation?.instructions?.any { instruction ->
+                        instruction.getReference<StringReference>()?.string == ", post="
+                    } == true
+            },
+        ) ?: return@mapNotNull null
+        val wrapperPostField = wrapperToString.fieldForToStringLabel(", post=")
+        if (wrapperPostField.type != postDescriptor) return@mapNotNull null
+        val accessors = wrapperClass.methods.filter { candidate ->
+            isCanonicalPostAccessor(candidate, wrapperPostField, postResultField, metadataPostType)
+        }
+        val suppliedInCaller = ownerClass.methods.any { caller ->
+            callerSuppliesSplitCanonicalPost(
+                caller = caller,
+                calleeDescriptor = methodDescriptor,
+                postParamIndex = postParamIndex,
+                containerField = containerField,
+                wrapperPostField = wrapperPostField,
+                postResultField = postResultField,
+                canonicalAccessors = accessors,
+            )
+        }
+        if (!suppliedInCaller) return@mapNotNull null
+        ResolvedVideoTabPostTuple(containerField, wrapperPostField)
+    }
+    return requireExactlyOne(
+        "NewX video-tab post source on split download path in $method",
+        tuples,
+    )
+}
+
+private fun callerSuppliesSplitCanonicalPost(
+    caller: Method,
+    calleeDescriptor: String,
+    postParamIndex: Int,
+    containerField: FieldReference,
+    wrapperPostField: FieldReference,
+    postResultField: FieldReference,
+    canonicalAccessors: List<Method>,
+): Boolean {
+    if (AccessFlags.STATIC.isSet(caller.accessFlags)) return false
+    val instructions = caller.implementation?.instructions?.toList() ?: return false
+    val receiverOffset = 1
+    val paramSize = caller.parameterTypes.sumOf { if (it.toString() == "J" || it.toString() == "D") 2 else 1 }
+    val p0 = caller.implementation!!.registerCount - paramSize - receiverOffset
+    return instructions.withIndex().any { (callIndex, call) ->
+        if (call.opcode !in setOf(Opcode.INVOKE_VIRTUAL, Opcode.INVOKE_VIRTUAL_RANGE)) return@any false
+        if (call.getReference<MethodReference>()?.toString() != calleeDescriptor) return@any false
+        val args = call.registersUsed
+        val receiverReg = args.firstOrNull() ?: return@any false
+        val postArgReg = args.getOrNull(postParamIndex + 1) ?: return@any false
+        if (!caller.provesParameterValue(callIndex, receiverReg, p0)) return@any false
+
+        val containerReads = (0 until callIndex).mapNotNull { readIndex ->
+            val read = instructions[readIndex] as? TwoRegisterInstruction ?: return@mapNotNull null
+            if (read.opcode != Opcode.IGET_OBJECT ||
+                instructions[readIndex].getReference<FieldReference>()?.toString() != containerField.toString()
+            ) return@mapNotNull null
+            if (!caller.provesParameterValue(readIndex, read.registerB, p0)) return@mapNotNull null
+            readIndex to read.registerA
+        }
+        containerReads.any { (readIndex, containerReg) ->
+            // Either canonical accessor call on containerReg -> postArgReg, or inlined wrapperPost -> postResult.
+            val viaAccessor = (readIndex + 1 until callIndex).any { accIndex ->
+                val accInsn = instructions[accIndex]
+                if (accInsn.opcode !in INVOKE_OPCODES) return@any false
+                val accRef = accInsn.getReference<MethodReference>() ?: return@any false
+                if (canonicalAccessors.none { it.toString() == accRef.toString() }) return@any false
+                val accReceiver = accInsn.registersUsed.singleOrNull() ?: return@any false
+                val accResult = instructions.getOrNull(accIndex + 1) as? OneRegisterInstruction ?: return@any false
+                accResult.opcode == Opcode.MOVE_RESULT_OBJECT &&
+                    caller.provesValueFromInstruction(readIndex, containerReg, accIndex, accReceiver) &&
+                    caller.provesValueFromInstructionOnSourcePaths(accIndex + 1, accResult.registerA, callIndex, postArgReg)
+            }
+            val viaInlinedChain = (readIndex + 1 until callIndex).any { wrapperIdx ->
+                val wInsn = instructions[wrapperIdx] as? TwoRegisterInstruction ?: return@any false
+                if (wInsn.opcode != Opcode.IGET_OBJECT ||
+                    instructions[wrapperIdx].getReference<FieldReference>()?.toString() != wrapperPostField.toString()
+                ) return@any false
+                if (!caller.provesValueFromInstruction(readIndex, containerReg, wrapperIdx, wInsn.registerB)) {
+                    return@any false
+                }
+                (wrapperIdx + 1 until callIndex).any { postIdx ->
+                    val pInsn = instructions[postIdx] as? TwoRegisterInstruction ?: return@any false
+                    pInsn.opcode == Opcode.IGET_OBJECT &&
+                        instructions[postIdx].getReference<FieldReference>()?.toString() == postResultField.toString() &&
+                        caller.provesValueFromInstruction(wrapperIdx, wInsn.registerA, postIdx, pInsn.registerB) &&
+                        caller.provesValueFromInstructionOnSourcePaths(postIdx, pInsn.registerA, callIndex, postArgReg)
+                }
+            }
+            viaAccessor || viaInlinedChain
+        }
+    }
 }
 
 /**

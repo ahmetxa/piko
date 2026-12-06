@@ -30,8 +30,11 @@ internal object NewXVideoTabDownloadHandlerFingerprint : Fingerprint(
         methodCall(definingClass = "Lcom/x/models/", parameters = emptyList(), returnType = "Z"),
         string("subscriptions_watermarked_video_download_enabled"),
     ),
-    parameters = listOf("L"),
     returnType = "V",
+    custom = { method, _ ->
+        method.parameterTypes.size in 1..2 &&
+            method.parameterTypes.all { it.toString().startsWith("L") }
+    },
 )
 
 // All-tier premium gate used by media saving.

@@ -43,6 +43,7 @@ import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction10t
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderPackedSwitchPayload
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import app.crimera.patches.newx.misc.postoptions.postOptionsParameterOffset
+import app.crimera.patches.newx.misc.replysorting.enumSeedsOnSomePath
 import app.crimera.patches.newx.misc.postoptions.postOptionsFeedbackLookups
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReference
@@ -3645,6 +3646,80 @@ class NewXResolverLinterTest {
                 sectionTypes = setOf(sectionType),
                 rowConstructorIndex = 3,
                 rowRegister = 7, // register never added to any section
+            )
+        }
+    }
+
+    @Test
+    fun `reply sorting resolvers handle 12_49_0 hoisted seed and MutableStateFlow selection`() {
+        val enumClass = "Lcom/x/models/TimelineRankingMode;"
+        val relevanceField = "$enumClass->Relevance:$enumClass"
+
+        // 1. Hoisted enum sget with a conditional overwrite on the cached branch:
+        //    enumSeeds (all-paths) returns empty, enumSeedsOnSomePath resolves the initial seed.
+        val branchedPrefetch =
+            ImmutableMethod(
+                "Lcom/x/postdetail/PostDetailPresenter;",
+                "<init>",
+                listOf(ImmutableMethodParameter("Z", emptySet(), null)),
+                "V",
+                AccessFlags.PUBLIC.value,
+                emptySet(),
+                emptySet(),
+                MethodImplementationBuilder(4).apply {
+                    addInstruction("sget-object v0, $relevanceField".toInstruction())
+                    addInstruction(BuilderInstruction21t(Opcode.IF_EQZ, 3, getLabel("use_seed")))
+                    addInstruction("invoke-static {}, Lcom/x/postdetail/Cache;->cachedMode()$enumClass".toInstruction())
+                    addInstruction("move-result-object v0".toInstruction())
+                    addLabel("use_seed")
+                    addInstruction("invoke-static {v0}, Lcom/x/postdetail/Prefetch;->run($enumClass)V".toInstruction())
+                    addInstruction("return-void".toInstruction())
+                }.methodImplementation,
+            )
+        val acceptsTypedEnum: (MethodReference, Int) -> Boolean =
+            { ref, paramIdx -> ref.parameterTypes[paramIdx].toString() == enumClass }
+
+        assertEquals(emptyList(), branchedPrefetch.enumSeeds(enumClass, acceptsTypedEnum))
+        val somePathSeeds = branchedPrefetch.enumSeedsOnSomePath(enumClass, acceptsTypedEnum)
+        assertEquals(1, somePathSeeds.size)
+        assertEquals(0, somePathSeeds.single().index)
+        assertEquals(0, somePathSeeds.single().register)
+
+        // 2. Selection handler storing the chosen enum directly into MutableStateFlow.m(Object, Object).
+        val erasedSelectionFlowMethod =
+            ImmutableMethod(
+                "Lcom/x/postdetail/SelectionRef;",
+                "invoke",
+                listOf(ImmutableMethodParameter("Ljava/lang/Object;", emptySet(), null)),
+                "Ljava/lang/Object;",
+                AccessFlags.PUBLIC.value,
+                emptySet(),
+                emptySet(),
+                MethodImplementationBuilder(4).apply {
+                    // p0 = v2, p1 = v3
+                    addInstruction("check-cast v3, $enumClass".toInstruction())
+                    addInstruction("iget-object v0, v2, Lcom/x/postdetail/SelectionRef;->flow:Lkotlinx/coroutines/flow/e3;".toInstruction())
+                    addInstruction("invoke-static {}, Lkotlinx/coroutines/flow/MutableStateFlow;->current()Ljava/lang/Object;".toInstruction())
+                    addInstruction("move-result-object v1".toInstruction())
+                    addInstruction("invoke-interface {v0, v1, v3}, Lkotlinx/coroutines/flow/e3;->m(Ljava/lang/Object;Ljava/lang/Object;)Z".toInstruction())
+                    addInstruction("const-string v0, \"defaultUrtTimelineComponent\"".toInstruction())
+                    addInstruction("return-object v0".toInstruction())
+                }.methodImplementation,
+            )
+        val flowSite =
+            resolveReplySortingSelectionSite(
+                method = erasedSelectionFlowMethod,
+                enumClass = enumClass,
+                defaultUrtIndex = 5,
+            )
+        assertEquals(0, flowSite.castIndex)
+        assertEquals(4, flowSite.storeIndex)
+        assertEquals(3, flowSite.register)
+        assertFailsWith<PatchException> {
+            resolveReplySortingSelectionSite(
+                method = erasedSelectionFlowMethod,
+                enumClass = enumClass,
+                defaultUrtIndex = 3, // before the flow update
             )
         }
     }

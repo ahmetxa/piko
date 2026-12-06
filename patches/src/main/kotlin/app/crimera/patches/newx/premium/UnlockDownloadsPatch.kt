@@ -307,21 +307,31 @@ private fun Method.hasTimelineOfflinePolicy(
 }
 
 private fun proveDownstreamOfflinePremium(
-    handler: MutableMethod,
+    handler: Method,
     offlinePremium: MethodReference,
     classByType: (String) -> ClassDef?,
     timelineConstructor: Int? = null,
     hostField: FieldReference? = null,
+    searchRange: IntRange? = null,
 ) {
     val flow = DownloadFlow(handler)
     val instructions = flow.instructions
-    val offlineEvent = requireExactlyOne("NewX offline save event in $handler", instructions.indices.filter {
-        instructions[it].getReference<StringReference>()?.string == "download_video_to_offline"
-    })
-    val ordinaryEvent = requireExactlyOne("NewX offline proof boundary in $handler", instructions.indices.filter {
-        instructions[it].getReference<StringReference>()?.string == if (hostField == null) "download_video" else "remove_video_from_offline"
-    })
-    if (ordinaryEvent <= offlineEvent) throw PatchException("Unexpected NewX download event layout in $handler")
+    val searchStart: Int
+    val searchEnd: Int
+    if (searchRange != null) {
+        searchStart = searchRange.first
+        searchEnd = searchRange.last
+    } else {
+        val offlineEvent = requireExactlyOne("NewX offline save event in $handler", instructions.indices.filter {
+            instructions[it].getReference<StringReference>()?.string == "download_video_to_offline"
+        })
+        val ordinaryEvent = requireExactlyOne("NewX offline proof boundary in $handler", instructions.indices.filter {
+            instructions[it].getReference<StringReference>()?.string == if (hostField == null) "download_video" else "remove_video_from_offline"
+        })
+        if (ordinaryEvent <= offlineEvent) throw PatchException("Unexpected NewX download event layout in $handler")
+        searchStart = offlineEvent
+        searchEnd = ordinaryEvent
+    }
 
     fun capturesHost(index: Int, register: Int): Boolean {
         if (hostField == null) return flow.origin(index, register) == -flow.receiver - 1
@@ -329,7 +339,7 @@ private fun proveDownstreamOfflinePremium(
         return source.second.toString() == hostField.toString() && flow.readsReceiver(source.first)
     }
     val hostType = hostField?.type ?: handler.definingClass
-    val constructors = (offlineEvent until ordinaryEvent).filter { index ->
+    val constructors = (searchStart until searchEnd).filter { index ->
         if (timelineConstructor != null && index != timelineConstructor) return@filter false
         val reference = instructions[index].getReference<MethodReference>() ?: return@filter false
         reference.name == "<init>" &&
@@ -346,7 +356,7 @@ private fun proveDownstreamOfflinePremium(
     if (instance < 0 || instructions[instance].opcode != Opcode.NEW_INSTANCE ||
         instructions[instance].getReference<TypeReference>()?.type != constructor.definingClass
     ) throw PatchException("NewX offline coroutine receiver is not its allocated instance in $handler")
-    requireExactlyOne("NewX offline coroutine launch in $handler", (constructorIndex + 1 until ordinaryEvent).filter { index ->
+    requireExactlyOne("NewX offline coroutine launch in $handler", (constructorIndex + 1..searchEnd).filter { index ->
         val reference = instructions[index].getReference<MethodReference>() ?: return@filter false
         if (instructions[index].opcode !in setOf(Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE) ||
             !reference.definingClass.startsWith("Lkotlinx/coroutines/")
@@ -474,7 +484,72 @@ internal fun resolveVideoDownloadSubscriptionResults(
         requireExactlyOne("NewX video capability $required in $handler", references.filter { it == required.toString() })
     }
     val directOffline = requireAtMostOne("NewX direct offline premium capability in $handler", references.filter { it == offlinePremium.toString() })
-    if (directOffline == null) proveDownstreamOfflinePremium(handler, offlinePremium, classByType)
+    if (directOffline == null) {
+        val hasInlineOfflineEvent = handler.instructions.any {
+            it.getReference<StringReference>()?.string == "download_video_to_offline"
+        }
+        if (hasInlineOfflineEvent) {
+            proveDownstreamOfflinePremium(handler, offlinePremium, classByType)
+        } else {
+            val handlerDescriptor = "${handler.definingClass}->${handler.name}(${handler.parameterTypes.joinToString("")})${handler.returnType}"
+            val ownerClass = classByType(handler.definingClass)
+                ?: throw PatchException("Missing NewX video-tab owner class ${handler.definingClass}")
+            val eventHandler = requireExactlyOne(
+                "NewX video-tab event dispatcher for $handler",
+                ownerClass.methods.filter { candidate ->
+                    val code = candidate.implementation?.instructions?.toList().orEmpty()
+                    val offlineIdx = code.indexOfFirst { it.getReference<StringReference>()?.string == "download_video_to_offline" }
+                    val ordinaryIdx = code.indexOfFirst { it.getReference<StringReference>()?.string == "download_video" }
+                    offlineIdx >= 0 && ordinaryIdx > offlineIdx &&
+                        code.drop(ordinaryIdx + 1).any { insn ->
+                            insn.opcode in setOf(Opcode.INVOKE_VIRTUAL, Opcode.INVOKE_VIRTUAL_RANGE) &&
+                                insn.getReference<MethodReference>()?.toString() == handlerDescriptor
+                        }
+                },
+            )
+            if (eventHandler.subscriptionCalls().isNotEmpty()) {
+                throw PatchException("Unexpected direct subscription gate in NewX video-tab event dispatcher $eventHandler")
+            }
+            val eventFlow = DownloadFlow(eventHandler)
+            val eventCode = eventFlow.instructions
+            val offlineEvent = requireExactlyOne("NewX offline save event in $eventHandler", eventCode.indices.filter {
+                eventCode[it].getReference<StringReference>()?.string == "download_video_to_offline"
+            })
+            val ordinaryEvent = requireExactlyOne("NewX offline proof boundary in $eventHandler", eventCode.indices.filter {
+                eventCode[it].getReference<StringReference>()?.string == "download_video"
+            })
+            val helperRef = requireExactlyOne(
+                "NewX video-tab offline save helper in $eventHandler",
+                (offlineEvent + 1 until ordinaryEvent).mapNotNull { index ->
+                    val insn = eventCode[index]
+                    if (insn.opcode !in setOf(Opcode.INVOKE_VIRTUAL, Opcode.INVOKE_VIRTUAL_RANGE)) return@mapNotNull null
+                    val ref = insn.getReference<MethodReference>() ?: return@mapNotNull null
+                    if (ref.definingClass != handler.definingClass || ref.returnType != "V") return@mapNotNull null
+                    val receiver = insn.registersUsed.firstOrNull() ?: return@mapNotNull null
+                    if (eventFlow.origin(index, receiver) != -eventFlow.receiver - 1) return@mapNotNull null
+                    val targetCode = downloadMethod(ref, classByType).implementation?.instructions ?: return@mapNotNull null
+                    val launchesCoroutine = targetCode.any { targetInsn ->
+                        val targetRef = targetInsn.getReference<MethodReference>() ?: return@any false
+                        targetRef.name == "<init>" &&
+                            classByType(targetRef.definingClass)?.superclass == "Lkotlin/coroutines/jvm/internal/SuspendLambda;"
+                    }
+                    ref.takeIf { launchesCoroutine }
+                },
+            )
+            val offlineHelper = downloadMethod(helperRef, classByType)
+            if (offlineHelper.subscriptionCalls().isNotEmpty()) {
+                throw PatchException("Unexpected direct subscription gate in NewX video-tab offline helper $offlineHelper")
+            }
+            val helperCode = offlineHelper.implementation?.instructions?.toList()
+                ?: throw PatchException("NewX video-tab offline helper has no body: $offlineHelper")
+            proveDownstreamOfflinePremium(
+                offlineHelper,
+                offlinePremium,
+                classByType,
+                searchRange = helperCode.indices,
+            )
+        }
+    }
     return results
 }
 

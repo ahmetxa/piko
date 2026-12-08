@@ -158,7 +158,7 @@ private fun Method.isTimelineTabsRenderer(): Boolean {
  * shape, or null. Each declared variant is tried explicitly: callback parameters are object
  * descriptors too, so a leading run of object descriptors cannot separate the variants.
  */
-private fun timelineTabsLeadingObjectCount(parameters: List<String>): Int? {
+internal fun timelineTabsLeadingObjectCount(parameters: List<String>): Int? {
     for (leadingObjects in TIMELINE_TABS_LEADING_OBJECT_COUNTS) {
         if (hasTimelineTabsParameters(parameters, leadingObjects)) return leadingObjects
     }
@@ -174,10 +174,16 @@ private fun hasTimelineTabsParameters(
 
     val callbackStart = leadingObjects
     val flagStart = callbackStart + TIMELINE_TABS_CALLBACK_PREFIX.size
+    val flagEnd = flagStart + TIMELINE_TABS_FLAG_COUNT
     val tailStart = parameters.size - TIMELINE_TABS_TAIL.size
-    if (tailStart - flagStart != TIMELINE_TABS_FLAG_COUNT) return false
+    if (flagEnd > tailStart) return false
     if (parameters.subList(callbackStart, flagStart) != TIMELINE_TABS_CALLBACK_PREFIX) return false
-    if (parameters.subList(flagStart, tailStart).any { it != BOOLEAN_DESCRIPTOR }) return false
+    if (parameters.subList(flagStart, flagEnd).any { it != BOOLEAN_DESCRIPTOR }) return false
+    val extraMiddle = parameters.subList(flagEnd, tailStart)
+    if (extraMiddle.size > 1) return false
+    if (extraMiddle.size == 1 && !(extraMiddle[0].startsWith(COMMON_TABS_SCOPE) && extraMiddle[0].endsWith(';'))) {
+        return false
+    }
     return parameters.subList(tailStart, parameters.size) == TIMELINE_TABS_TAIL
 }
 

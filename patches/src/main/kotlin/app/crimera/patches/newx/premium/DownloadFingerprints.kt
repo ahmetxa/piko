@@ -78,7 +78,7 @@ private const val DOWNLOADABLE_TEXT = ", isDownloadable="
 
 // The model accessor is obfuscated, so derive its field from the semantic toString label. The
 // shared resolver handles both direct and helper-based StringBuilder layouts.
-private fun downloadableField(classDef: ClassDef): FieldReference {
+internal fun downloadableField(classDef: ClassDef): FieldReference {
     val toStringMethods =
         classDef.methods.filter { method ->
             method.name == "toString" &&
@@ -201,7 +201,7 @@ internal object MediaContentGifIsDownloadableFingerprint : Fingerprint(
     },
 )
 
-private object MediaContentImageClassFingerprint : Fingerprint(
+internal object MediaContentImageClassFingerprint : Fingerprint(
     definingClass = "Lcom/x/models/",
     name = "toString",
     filters = listOf(string("MediaContentImage(mediaId=")),

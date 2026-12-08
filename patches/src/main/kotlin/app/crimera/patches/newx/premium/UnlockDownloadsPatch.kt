@@ -13,6 +13,7 @@ import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.classDefByOrNull
 import app.morphe.patcher.patch.patch
+import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
 import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import app.morphe.patcher.util.getReference
 import app.morphe.patcher.util.registersUsed
@@ -633,25 +634,13 @@ private fun forceBooleanResult(match: Match) {
     }
 }
 
-private fun forceMediaClassDownloadable(match: Match) {
-    val booleanFields =
-        match.method.instructions
-            .mapNotNull { it.getReference<FieldReference>() }
-            .filter { it.type == "Z" }
-            .distinctBy(FieldReference::toString)
-    if (booleanFields.size != 1) {
-        throw PatchException(
-            "Expected one NewX downloadable boolean field in ${match.originalMethod}, found " +
-                "${booleanFields.size}: ${booleanFields.joinToString()}",
-        )
-    }
-    val downloadableField = booleanFields.single()
-
-    forceBooleanResult(match)
-
-    val constructors = match.classDef.methods.filter { it.name == "<init>" }
+internal fun forceDownloadableFieldInConstructors(
+    classDef: MutableClass,
+    downloadableField: FieldReference,
+) {
+    val constructors = classDef.methods.filter { it.name == "<init>" }
     if (constructors.isEmpty()) {
-        throw PatchException("NewX downloadable media class has no constructors: ${match.originalClassDef.type}")
+        throw PatchException("NewX downloadable media class has no constructors: ${classDef.type}")
     }
 
     var patchedConstructorWrites = 0
@@ -682,6 +671,50 @@ private fun forceMediaClassDownloadable(match: Match) {
             "NewX downloadable field is never initialized in a constructor: $downloadableField",
         )
     }
+}
+
+private fun forceMediaClassDownloadable(match: Match) {
+    val booleanFields =
+        match.method.instructions
+            .mapNotNull { it.getReference<FieldReference>() }
+            .filter { it.type == "Z" }
+            .distinctBy(FieldReference::toString)
+    if (booleanFields.size != 1) {
+        throw PatchException(
+            "Expected one NewX downloadable boolean field in ${match.originalMethod}, found " +
+                "${booleanFields.size}: ${booleanFields.joinToString()}",
+        )
+    }
+    val downloadableField = booleanFields.single()
+
+    forceBooleanResult(match)
+    forceDownloadableFieldInConstructors(match.classDef, downloadableField)
+}
+
+internal fun forceMediaClassDownloadableFieldOnly(
+    classDef: MutableClass,
+    originalClassDef: ClassDef,
+) {
+    val downloadableField = downloadableField(originalClassDef)
+    val unexpectedAccessors =
+        originalClassDef.methods.filter { method ->
+            method.returnType == "Z" &&
+                method.parameterTypes.isEmpty() &&
+                (
+                    method.name == "isDownloadable" ||
+                        method.implementation?.instructions?.any { instruction ->
+                            instruction.opcode == Opcode.IGET_BOOLEAN &&
+                                instruction.getReference<FieldReference>()?.toString() == downloadableField.toString()
+                        } == true
+                    )
+        }
+    if (unexpectedAccessors.isNotEmpty()) {
+        throw PatchException(
+            "Expected no downloadable accessor in ${originalClassDef.type} when falling back to " +
+                "constructor field patching, found: ${unexpectedAccessors.joinToString { it.toString() }}",
+        )
+    }
+    forceDownloadableFieldInConstructors(classDef, downloadableField)
 }
 
 private fun requireMatches(
@@ -758,10 +791,24 @@ val newXDownloadPatch =
                 MediaContentGifIsDownloadableFingerprint.scopedMatchAll(),
                 expectedCount = 1,
             ).forEach(::forceMediaClassDownloadable)
-            requireMatches(
-                "NewX image media downloadability method",
-                MediaContentImageIsDownloadableFingerprint.scopedMatchAll(),
-                expectedCount = 1,
-            ).forEach(::forceMediaClassDownloadable)
+            val imageAccessorMatches =
+                MediaContentImageIsDownloadableFingerprint.scopedMatchAllOrNull().orEmpty()
+            if (imageAccessorMatches.isNotEmpty()) {
+                requireMatches(
+                    "NewX image media downloadability method",
+                    imageAccessorMatches,
+                    expectedCount = 1,
+                ).forEach(::forceMediaClassDownloadable)
+            } else {
+                val imageClassMatch =
+                    requireExactlyOne(
+                        "NewX image media class",
+                        MediaContentImageClassFingerprint.scopedMatchAll(),
+                    )
+                forceMediaClassDownloadableFieldOnly(
+                    imageClassMatch.classDef,
+                    imageClassMatch.originalClassDef,
+                )
+            }
         }
     }

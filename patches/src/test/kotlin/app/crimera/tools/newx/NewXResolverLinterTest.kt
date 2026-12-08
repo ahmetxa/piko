@@ -99,6 +99,9 @@ import app.crimera.patches.newx.timeline.resolveProvenForYouCurrentPageRefreshBr
 import app.crimera.patches.newx.misc.drawer.resolveDrawerItemModel
 import app.crimera.patches.newx.misc.drawer.requireRegistersDeadAt
 import app.crimera.patches.newx.misc.navbar.toSmaliDescriptor
+import app.crimera.patches.newx.premium.forceMediaClassDownloadableFieldOnly
+import app.crimera.patches.newx.timeline.timelineTabsLeadingObjectCount
+import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
 
 private const val DRAWER_OWNER = "Lcom/x/main/drawer/Owner;"
 private const val DRAWER_ITEM = "Lcom/x/main/drawer/Item;"
@@ -3721,6 +3724,149 @@ class NewXResolverLinterTest {
                 enumClass = enumClass,
                 defaultUrtIndex = 3, // before the flow update
             )
+        }
+    }
+
+    @Test
+    fun `timeline tabs renderer accepts optional common tabs state parameter in 12_50_0`() {
+        val pages = "Lcom/arkivanov/decompose/router/pages/a;"
+        val pagerState = "Landroidx/compose/foundation/pager/k0;"
+        val fn1 = "Lkotlin/jvm/functions/Function1;"
+        val fn0 = "Lkotlin/jvm/functions/Function0;"
+        val modifier = "Landroidx/compose/ui/Modifier;"
+        val composer = "Landroidx/compose/runtime/Composer;"
+        val tabsState = "Lcom/x/ui/common/tabs/d0;"
+
+        // 12.49.0 variant 1 and variant 2
+        assertEquals(
+            1,
+            timelineTabsLeadingObjectCount(
+                listOf(pages, fn1, fn1, "Z", "Z", "Z", fn0, modifier, composer, "I"),
+            ),
+        )
+        assertEquals(
+            2,
+            timelineTabsLeadingObjectCount(
+                listOf(pages, pagerState, fn1, fn1, "Z", "Z", "Z", fn0, modifier, composer, "I"),
+            ),
+        )
+        // 12.50.0 variant 2 with tabsState inserted after the 3 boolean flags
+        assertEquals(
+            2,
+            timelineTabsLeadingObjectCount(
+                listOf(pages, pagerState, fn1, fn1, "Z", "Z", "Z", tabsState, fn0, modifier, composer, "I"),
+            ),
+        )
+        // Rejects non-common/tabs object or more than 1 middle parameter
+        assertNull(
+            timelineTabsLeadingObjectCount(
+                listOf(pages, pagerState, fn1, fn1, "Z", "Z", "Z", "Ljava/lang/String;", fn0, modifier, composer, "I"),
+            ),
+        )
+        assertNull(
+            timelineTabsLeadingObjectCount(
+                listOf(pages, pagerState, fn1, fn1, "Z", "Z", "Z", tabsState, tabsState, fn0, modifier, composer, "I"),
+            ),
+        )
+    }
+
+    @Test
+    fun `forceMediaClassDownloadableFieldOnly patches constructor writes when accessor is stripped`() {
+        val imageType = "Lcom/x/models/v4;"
+        val sbType = "Ljava/lang/StringBuilder;"
+        val fieldRef = "$imageType->g:Z"
+
+        val toStringMethod =
+            ImmutableMethod(
+                imageType,
+                "toString",
+                emptyList<ImmutableMethodParameter>(),
+                "Ljava/lang/String;",
+                AccessFlags.PUBLIC.value or AccessFlags.FINAL.value,
+                emptySet<ImmutableAnnotation>(),
+                emptySet<HiddenApiRestriction>(),
+                MethodImplementationBuilder(3).apply {
+                    addInstruction("new-instance v0, $sbType".toInstruction())
+                    addInstruction("invoke-direct {v0}, $sbType-><init>()V".toInstruction())
+                    addInstruction("const-string v1, \"MediaContentImage(mediaId=\"".toInstruction())
+                    addInstruction("invoke-virtual {v0, v1}, $sbType->append(Ljava/lang/String;)$sbType".toInstruction())
+                    addInstruction("const-string v1, \", isDownloadable=\"".toInstruction())
+                    addInstruction("invoke-virtual {v0, v1}, $sbType->append(Ljava/lang/String;)$sbType".toInstruction())
+                    addInstruction("iget-boolean v1, v2, $fieldRef".toInstruction())
+                    addInstruction("invoke-virtual {v0, v1}, $sbType->append(Z)$sbType".toInstruction())
+                    addInstruction("invoke-virtual {v0}, $sbType->toString()Ljava/lang/String;".toInstruction())
+                    addInstruction("move-result-object v0".toInstruction())
+                    addInstruction("return-object v0".toInstruction())
+                }.methodImplementation,
+            )
+
+        val ctorMethod =
+            ImmutableMethod(
+                imageType,
+                "<init>",
+                listOf(ImmutableMethodParameter("Z", emptySet(), null)),
+                "V",
+                AccessFlags.PUBLIC.value or AccessFlags.CONSTRUCTOR.value,
+                emptySet<ImmutableAnnotation>(),
+                emptySet<HiddenApiRestriction>(),
+                MethodImplementationBuilder(2).apply {
+                    // p0 = v0, p1 = v1
+                    addInstruction("invoke-direct {v0}, Ljava/lang/Object;-><init>()V".toInstruction())
+                    addInstruction("iput-boolean v1, v0, $fieldRef".toInstruction())
+                    addInstruction("return-void".toInstruction())
+                }.methodImplementation,
+            )
+
+        val imageClassDef =
+            ImmutableClassDef(
+                imageType,
+                AccessFlags.PUBLIC.value or AccessFlags.FINAL.value,
+                "Lcom/x/models/c5;",
+                emptyList<String>(),
+                null,
+                emptySet<ImmutableAnnotation>(),
+                listOf(ImmutableField(imageType, "g", "Z", AccessFlags.PUBLIC.value or AccessFlags.FINAL.value, null, emptySet(), emptySet())),
+                listOf(ctorMethod, toStringMethod),
+            )
+
+        val mutableImageClass = MutableClass(imageClassDef)
+        forceMediaClassDownloadableFieldOnly(mutableImageClass, imageClassDef)
+
+        val patchedCtor = mutableImageClass.methods.single { it.name == "<init>" }
+        val ctorInsns = patchedCtor.instructions.toList()
+        val constHook = ctorInsns.firstOrNull { it.opcode == Opcode.CONST_4 }
+        assertTrue(constHook != null, "Expected const/4 hook before iput-boolean")
+        assertEquals(1, (constHook as com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction).narrowLiteral)
+        assertEquals(1, (constHook as OneRegisterInstruction).registerA)
+
+        // When a zero-arg boolean getter reading the downloadable field still exists, fail closed.
+        val unexpectedGetter =
+            ImmutableMethod(
+                imageType,
+                "h",
+                emptyList<ImmutableMethodParameter>(),
+                "Z",
+                AccessFlags.PUBLIC.value or AccessFlags.FINAL.value,
+                emptySet<ImmutableAnnotation>(),
+                emptySet<HiddenApiRestriction>(),
+                MethodImplementationBuilder(2).apply {
+                    addInstruction("iget-boolean v0, v1, $fieldRef".toInstruction())
+                    addInstruction("return v0".toInstruction())
+                }.methodImplementation,
+            )
+        val classWithGetter =
+            ImmutableClassDef(
+                imageType,
+                AccessFlags.PUBLIC.value or AccessFlags.FINAL.value,
+                "Lcom/x/models/c5;",
+                emptyList<String>(),
+                null,
+                emptySet<ImmutableAnnotation>(),
+                listOf(ImmutableField(imageType, "g", "Z", AccessFlags.PUBLIC.value or AccessFlags.FINAL.value, null, emptySet(), emptySet())),
+                listOf(ctorMethod, toStringMethod, unexpectedGetter),
+            )
+        assertFailsWith<PatchException> {
+            forceMediaClassDownloadableFieldOnly(MutableClass(classWithGetter), classWithGetter)
         }
     }
 

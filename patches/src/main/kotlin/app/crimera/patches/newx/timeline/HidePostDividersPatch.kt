@@ -157,6 +157,46 @@ private object NewXReplyFacepileDividerFingerprint : Fingerprint(
     },
 )
 
+private object NewXReplyFacepileStateFingerprint : Fingerprint(
+    definingClass = "Lcom/x/urt/",
+    name = "toString",
+    returnType = "Ljava/lang/String;",
+    parameters = emptyList(),
+    filters = listOf(string("ReplyFacepileState(users=")),
+)
+
+private object NewXReplyFacepileIndexedDividerFingerprint : Fingerprint(
+    definingClass = "Lcom/x/",
+    isStatic = true,
+    returnType = "V",
+    filters = listOf(
+        fieldAccess(opcode = Opcode.IGET_OBJECT, type = ARRAY_LIST_DESCRIPTOR),
+        methodCall(
+            definingClass = ARRAY_LIST_DESCRIPTOR,
+            name = "size",
+            parameters = emptyList(),
+            returnType = "I",
+        ),
+        methodCall(
+            definingClass = ARRAY_LIST_DESCRIPTOR,
+            name = "get",
+            parameters = listOf("I"),
+            returnType = OBJECT_DESCRIPTOR,
+        ),
+        methodCall(
+            definingClass = "Landroidx/compose/ui/draw/",
+            parameters = listOf(MODIFIER_DESCRIPTOR, FUNCTION1_DESCRIPTOR),
+            returnType = MODIFIER_DESCRIPTOR,
+        ),
+    ),
+    custom = { method, _ ->
+        method.parameterDescriptors().hasComposeShape(
+            required = listOf(MODIFIER_DESCRIPTOR, COMPOSER_DESCRIPTOR),
+            last = INSETS_DESCRIPTOR,
+        ) && method.readsOneArrayListFieldFromParameter()
+    },
+)
+
 /** The URT timeline content builder that adds timeline items and inter-module divider separators. */
 private object NewXTimelineModuleBuilderFingerprint : Fingerprint(
     definingClass = URT_UI_SCOPE,
@@ -217,26 +257,34 @@ internal fun List<Instruction>.readsArrayListFromParameter(
     }
 }
 
-private fun Method.readsOneArrayListFieldFromParameter(): Boolean {
-    val methodImplementation = implementation ?: return false
+internal fun Method.singleParameterArrayListFieldOrNull(): FieldReference? {
+    val methodImplementation = implementation ?: return null
     val instructions = methodImplementation.instructions.toList()
     val firstParameterRegister =
         methodImplementation.registerCount - numberOfParameterRegisters
-    val listFields =
-        instructions.mapIndexedNotNull { index, instruction ->
-            if (
-                !instructions.readsArrayListFromParameter(
-                    readIndex = index,
-                    firstParameterRegister = firstParameterRegister,
-                    registerCount = methodImplementation.registerCount,
-                )
-            ) {
-                return@mapIndexedNotNull null
-            }
-            instruction.getReference<FieldReference>() ?: return@mapIndexedNotNull null
-        }.distinctBy(FieldReference::toString)
-    return listFields.size == 1
+    var uniqueField: FieldReference? = null
+    for (index in instructions.indices) {
+        if (
+            !instructions.readsArrayListFromParameter(
+                readIndex = index,
+                firstParameterRegister = firstParameterRegister,
+                registerCount = methodImplementation.registerCount,
+            )
+        ) {
+            continue
+        }
+        val field = instructions[index].getReference<FieldReference>() ?: continue
+        if (uniqueField == null) {
+            uniqueField = field
+        } else if (uniqueField.toString() != field.toString()) {
+            return null
+        }
+    }
+    return uniqueField
 }
+
+private fun Method.readsOneArrayListFieldFromParameter(): Boolean =
+    singleParameterArrayListFieldOrNull() != null
 
 
 private fun Instruction.isLazyListItemCall(): Boolean {
@@ -494,10 +542,19 @@ private fun resolveReplyFacepileDrawCall(method: Method): ReplyFacepileDrawCall 
 private fun patchReplyFacepileDivider(
     setting: ToggleSettingDefinition,
 ) {
+    val iteratorMatches = NewXReplyFacepileDividerFingerprint.scopedMatchAllOrNull().orEmpty()
+    val facepileStateTypes =
+        NewXReplyFacepileStateFingerprint.scopedMatchAllOrNull().orEmpty()
+            .map { it.originalClassDef.type }
+            .toSet()
+    val indexedMatches =
+        NewXReplyFacepileIndexedDividerFingerprint.scopedMatchAllOrNull().orEmpty().filter { match ->
+            match.originalMethod.singleParameterArrayListFieldOrNull()?.definingClass in facepileStateTypes
+        }
     val renderer =
         requireExactlyOne(
             label = "NewX reply facepile divider renderer",
-            candidates = NewXReplyFacepileDividerFingerprint.scopedMatchAllOrNull().orEmpty(),
+            candidates = (iteratorMatches + indexedMatches).distinctBy { it.originalMethod.toString() },
         )
     val originalMethod = renderer.method
     val originalRegisterCount =

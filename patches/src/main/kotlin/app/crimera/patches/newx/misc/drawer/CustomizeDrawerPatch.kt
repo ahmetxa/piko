@@ -50,6 +50,7 @@ import app.crimera.patches.common.requireAtMostOne
 import app.crimera.patches.common.requireExactlyOne
 import app.crimera.patches.common.valueReachesRegister
 import app.crimera.patches.common.scopedMatchAll
+import app.crimera.patches.common.scopedMatchAllOrNull
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.fieldAccess
@@ -67,6 +68,7 @@ import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
 import com.android.tools.smali.dexlib2.iface.instruction.NarrowLiteralInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction22x
@@ -784,6 +786,99 @@ private fun Method.closeEventCallIndex(tabChangeIndex: Int): Int {
     } ?: throw PatchException("NewX drawer close call after the tab change is missing in $this")
 }
 
+private val HELPER_CALL_OPCODES = setOf(
+    Opcode.INVOKE_VIRTUAL,
+    Opcode.INVOKE_VIRTUAL_RANGE,
+    Opcode.INVOKE_DIRECT,
+    Opcode.INVOKE_DIRECT_RANGE,
+)
+
+private const val INTRINSICS_DESCRIPTOR = "Lkotlin/jvm/internal/Intrinsics;"
+
+/**
+ * Finds zero-arg `this` helper methods invoked inside the `Intrinsics.areEqual(item, communitiesItem)`
+ * branch of a drawer click handler when R8 outlines the Communities tab navigation out of `l(...)`.
+ */
+internal fun resolveCommunitiesDelegatedHelpers(
+    handler: Method,
+    communitiesItem: String,
+): List<MethodReference> {
+    val code = handler.implementation?.instructions?.toList() ?: return emptyList()
+    if (handler.parameterTypes.isEmpty()) return emptyList()
+    val offsets = IntArray(code.size)
+    var runningOffset = 0
+    for (index in code.indices) {
+        offsets[index] = runningOffset
+        runningOffset += code[index].codeUnits
+    }
+
+    val p0 = handler.p0Register
+    val p1 = p0 + 1
+    val helpers = mutableListOf<MethodReference>()
+
+    for (sgetIdx in code.indices) {
+        val sget = code[sgetIdx]
+        if (sget.opcode != Opcode.SGET_OBJECT) continue
+        val field = sget.getReference<FieldReference>() ?: continue
+        if (field.definingClass != communitiesItem || field.type != communitiesItem) continue
+        val sgetReg = (sget as OneRegisterInstruction).registerA
+
+        for (eqIdx in (sgetIdx + 1) until code.size) {
+            val eq = code[eqIdx]
+            if (eq.opcode != Opcode.INVOKE_STATIC && eq.opcode != Opcode.INVOKE_STATIC_RANGE) continue
+            val eqRef = eq.getReference<MethodReference>() ?: continue
+            if (eqRef.definingClass != INTRINSICS_DESCRIPTOR ||
+                eqRef.name != "areEqual" ||
+                eqRef.returnType != "Z" ||
+                eqRef.parameterTypes.map(CharSequence::toString) != listOf(OBJECT_DESCRIPTOR, OBJECT_DESCRIPTOR)
+            ) {
+                continue
+            }
+            val eqRegs = eq.registersUsed
+            if (eqRegs.size != 2) continue
+            val matchesArgs =
+                (handler.provesValueFromInstruction(sgetIdx, sgetReg, eqIdx, eqRegs[0]) &&
+                    handler.provesParameterValue(eqIdx, eqRegs[1], p1)) ||
+                    (handler.provesValueFromInstruction(sgetIdx, sgetReg, eqIdx, eqRegs[1]) &&
+                        handler.provesParameterValue(eqIdx, eqRegs[0], p1))
+            if (!matchesArgs) continue
+
+            val moveIdx = eqIdx + 1
+            val moveInsn = code.getOrNull(moveIdx) as? OneRegisterInstruction ?: continue
+            if (code[moveIdx].opcode != Opcode.MOVE_RESULT) continue
+            val moveReg = moveInsn.registerA
+
+            for (ifIdx in (moveIdx + 1) until code.size) {
+                val ifInsn = code[ifIdx]
+                if (ifInsn.opcode != Opcode.IF_EQZ) continue
+                val ifReg = (ifInsn as OneRegisterInstruction).registerA
+                if (!handler.provesValueFromInstruction(moveIdx, moveReg, ifIdx, ifReg)) continue
+
+                val targetOffset = offsets[ifIdx] + (ifInsn as OffsetInstruction).codeOffset
+                for (callIdx in (ifIdx + 1) until code.size) {
+                    if (offsets[callIdx] >= targetOffset) break
+                    val insn = code[callIdx]
+                    if (insn.opcode in CASE_END_OPCODES) break
+                    if (insn.opcode !in HELPER_CALL_OPCODES) continue
+                    val ref = insn.getReference<MethodReference>() ?: continue
+                    val regs = insn.registersUsed
+                    if (ref.definingClass == handler.definingClass &&
+                        ref.parameterTypes.isEmpty() &&
+                        ref.returnType == "V" &&
+                        regs.size == 1 &&
+                        handler.provesParameterValue(callIdx, regs.single(), p0)
+                    ) {
+                        helpers += ref
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    return helpers.distinctBy(MethodReference::toString)
+}
+
 private fun resolveItemDrawerTabNavigation(
     tabData: NewXNavBarTabData,
     model: DrawerItemModel,
@@ -793,8 +888,7 @@ private fun resolveItemDrawerTabNavigation(
     val communitiesItem = requireExactlyOne(
         "NewX drawer Communities item", model.branchesWithTitle(communitiesTitle),
     ).itemType
-    val match = requireExactlyOne(
-        "NewX item drawer Communities navigation",
+    val directMatches =
         Fingerprint(
             definingClass = "Lcom/x/main/landing/",
             parameters = listOf(itemType),
@@ -811,12 +905,46 @@ private fun resolveItemDrawerTabNavigation(
                     opcodes = INVOKE_INTERFACE_OPCODES,
                 ),
             ),
-        ).scopedMatchAll(),
-    )
-    val method = match.originalMethod
+        ).scopedMatchAllOrNull().orEmpty().map { match ->
+            Triple(match.originalMethod, match.instructionMatches[1].index, match.instructionMatches[2].index)
+        }
+    val delegatedMatches =
+        Fingerprint(
+            definingClass = "Lcom/x/main/landing/",
+            parameters = listOf(itemType),
+            returnType = "V",
+            isStatic = false,
+            filters = listOf(
+                fieldAccess(opcode = Opcode.SGET_OBJECT, definingClass = communitiesItem, type = communitiesItem),
+            ),
+        ).scopedMatchAllOrNull().orEmpty().flatMap { handlerMatch ->
+            resolveCommunitiesDelegatedHelpers(handlerMatch.originalMethod, communitiesItem).flatMap { helperRef ->
+                Fingerprint(
+                    definingClass = helperRef.definingClass,
+                    name = helperRef.name,
+                    parameters = emptyList(),
+                    returnType = "V",
+                    isStatic = false,
+                    filters = listOf(
+                        fieldAccess(opcode = Opcode.SGET_OBJECT, definingClass = tabData.navigationType, name = "COMMUNITIES"),
+                        methodCall(
+                            definingClass = FUNCTION1_DESCRIPTOR,
+                            name = "invoke",
+                            parameters = listOf(OBJECT_DESCRIPTOR),
+                            returnType = OBJECT_DESCRIPTOR,
+                            opcodes = INVOKE_INTERFACE_OPCODES,
+                        ),
+                    ),
+                ).scopedMatchAllOrNull().orEmpty().map { match ->
+                    Triple(match.originalMethod, match.instructionMatches[0].index, match.instructionMatches[1].index)
+                }
+            }
+        }
+    val (method, enumRead, tabChange) = requireExactlyOne(
+        "NewX item drawer Communities navigation",
+        (directMatches + delegatedMatches).distinctBy { it.first.toString() },
+    ) { it.first.toString() }
     val code = method.instructions.toList()
-    val enumRead = match.instructionMatches[1].index
-    val tabChange = match.instructionMatches[2].index
     val close = method.closeEventCallIndex(tabChange)
     val (tabFunction, tabArgument) = code[tabChange].registersUsed
     val (closeReceiver, closeArgument) = code[close].registersUsed

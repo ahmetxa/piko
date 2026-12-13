@@ -97,6 +97,10 @@ import app.crimera.patches.newx.misc.postoptions.resolvePostOptionsRowDelegate
 import app.crimera.patches.newx.misc.postoptions.resolvePostOptionsRowIconConsumer
 import app.crimera.patches.newx.timeline.resolveProvenForYouCurrentPageRefreshBridges
 import app.crimera.patches.newx.misc.drawer.resolveDrawerItemModel
+import app.crimera.patches.newx.misc.drawer.resolveCommunitiesDelegatedHelpers
+import app.crimera.patches.newx.misc.mediatab.hasBottomPaginatorTriggerParameters
+import app.crimera.patches.newx.misc.postdetails.isSlotActivationParameters
+import app.crimera.patches.newx.timeline.singleParameterArrayListFieldOrNull
 import app.crimera.patches.newx.misc.drawer.requireRegistersDeadAt
 import app.crimera.patches.newx.misc.navbar.toSmaliDescriptor
 import app.crimera.patches.newx.premium.forceMediaClassDownloadableFieldOnly
@@ -3868,6 +3872,119 @@ class NewXResolverLinterTest {
         assertFailsWith<PatchException> {
             forceMediaClassDownloadableFieldOnly(MutableClass(classWithGetter), classWithGetter)
         }
+    }
+
+    @Test
+    fun `resolveCommunitiesDelegatedHelpers finds zero-arg this helper inside Communities branch`() {
+        val landingClass = "Lcom/x/main/landing/c0;"
+        val itemBase = "Lcom/x/main/api/landing/w;"
+        val communitiesItem = "Lcom/x/main/api/landing/r;"
+        val otherItem = "Lcom/x/main/api/landing/s;"
+        val intrinsics = "Lkotlin/jvm/internal/Intrinsics;"
+
+        val handler =
+            ImmutableMethod(
+                landingClass,
+                "l",
+                listOf(ImmutableMethodParameter(itemBase, emptySet(), null)),
+                "V",
+                AccessFlags.PUBLIC.value or AccessFlags.FINAL.value,
+                emptySet<ImmutableAnnotation>(),
+                emptySet<HiddenApiRestriction>(),
+                MethodImplementationBuilder(4).apply {
+                    // p0 = v2, p1 = v3
+                    addInstruction("sget-object v0, $otherItem->a:$otherItem".toInstruction())
+                    addInstruction("invoke-static {v3, v0}, $intrinsics->areEqual(Ljava/lang/Object;Ljava/lang/Object;)Z".toInstruction())
+                    addInstruction("move-result v0".toInstruction())
+                    addInstruction(BuilderInstruction21t(Opcode.IF_EQZ, 0, getLabel("check_communities")))
+                    addInstruction("invoke-virtual {v2}, $landingClass->otherHelper()V".toInstruction())
+                    addInstruction("return-void".toInstruction())
+                    addLabel("check_communities")
+                    addInstruction("sget-object v0, $communitiesItem->a:$communitiesItem".toInstruction())
+                    addInstruction("invoke-static {v3, v0}, $intrinsics->areEqual(Ljava/lang/Object;Ljava/lang/Object;)Z".toInstruction())
+                    addInstruction("move-result v0".toInstruction())
+                    addInstruction(BuilderInstruction21t(Opcode.IF_EQZ, 0, getLabel("done")))
+                    addInstruction("new-instance v1, Ljava/lang/Object;".toInstruction())
+                    addInstruction("invoke-direct {v1}, Ljava/lang/Object;-><init>()V".toInstruction())
+                    addInstruction("invoke-virtual {v2}, $landingClass->d()V".toInstruction())
+                    addInstruction("return-void".toInstruction())
+                    addLabel("done")
+                    addInstruction("return-void".toInstruction())
+                }.methodImplementation,
+            )
+
+        val helpers = resolveCommunitiesDelegatedHelpers(handler, communitiesItem)
+        assertEquals(listOf("${landingClass}->d()V"), helpers.map { it.toString() })
+        assertTrue(resolveCommunitiesDelegatedHelpers(handler, "Lcom/x/main/api/landing/missing;").isEmpty())
+    }
+
+    @Test
+    fun `hasBottomPaginatorTriggerParameters accepts original and 12_51_0 reordered parameters`() {
+        val state = "Lcom/x/urt/paging/g;"
+        val lazyListState = "Landroidx/compose/foundation/lazy/l0;"
+        val gridState = "Landroidx/compose/foundation/lazy/grid/k;"
+        val fn2 = "Lkotlin/jvm/functions/Function2;"
+        val composer = "Landroidx/compose/runtime/Composer;"
+
+        assertTrue(hasBottomPaginatorTriggerParameters(listOf(state, lazyListState, fn2, composer, "I"), state))
+        assertTrue(hasBottomPaginatorTriggerParameters(listOf("I", lazyListState, composer, state, fn2), state))
+        assertFalse(hasBottomPaginatorTriggerParameters(listOf("I", gridState, composer, state, fn2), state))
+        assertFalse(
+            hasBottomPaginatorTriggerParameters(
+                listOf("I", lazyListState, composer, state, "Lkotlin/jvm/functions/Function0;", fn2),
+                state,
+            ),
+        )
+    }
+
+    @Test
+    fun `isSlotActivationParameters accepts both Function1 and Function2 orders`() {
+        val fn1 = "Lkotlin/jvm/functions/Function1;"
+        val fn2 = "Lkotlin/jvm/functions/Function2;"
+
+        assertTrue(isSlotActivationParameters(listOf(fn1, fn2)))
+        assertTrue(isSlotActivationParameters(listOf(fn2, fn1)))
+        assertFalse(isSlotActivationParameters(listOf(fn1, fn1)))
+        assertFalse(isSlotActivationParameters(listOf(fn1)))
+    }
+
+    @Test
+    fun `singleParameterArrayListFieldOrNull returns single parameter-proven ArrayList field`() {
+        val facepileState = "Lcom/x/urt/items/post/b1;"
+        val fieldRef = "$facepileState->a:Ljava/util/ArrayList;"
+
+        val singleFieldMethod =
+            ImmutableMethod(
+                "Lcom/x/urt/items/post/h;",
+                "d",
+                listOf(ImmutableMethodParameter(facepileState, emptySet(), null)),
+                "V",
+                AccessFlags.PUBLIC.value or AccessFlags.STATIC.value,
+                emptySet<ImmutableAnnotation>(),
+                emptySet<HiddenApiRestriction>(),
+                MethodImplementationBuilder(2).apply {
+                    addInstruction("iget-object v0, v1, $fieldRef".toInstruction())
+                    addInstruction("return-void".toInstruction())
+                }.methodImplementation,
+            )
+        assertEquals(fieldRef, singleFieldMethod.singleParameterArrayListFieldOrNull()?.toString())
+
+        val ambiguousMethod =
+            ImmutableMethod(
+                "Lcom/x/urt/items/post/h;",
+                "d2",
+                listOf(ImmutableMethodParameter(facepileState, emptySet(), null)),
+                "V",
+                AccessFlags.PUBLIC.value or AccessFlags.STATIC.value,
+                emptySet<ImmutableAnnotation>(),
+                emptySet<HiddenApiRestriction>(),
+                MethodImplementationBuilder(2).apply {
+                    addInstruction("iget-object v0, v1, $fieldRef".toInstruction())
+                    addInstruction("iget-object v0, v1, ${facepileState}->b:Ljava/util/ArrayList;".toInstruction())
+                    addInstruction("return-void".toInstruction())
+                }.methodImplementation,
+            )
+        assertNull(ambiguousMethod.singleParameterArrayListFieldOrNull())
     }
 
     private fun lint(source: String): List<ResolverLinter.Finding> =

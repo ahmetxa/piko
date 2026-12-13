@@ -395,6 +395,20 @@ private fun resolveComposeContracts(classDefs: List<ClassDef>): ResolvedComposeC
 }
 
 
+// The scroll state (LazyListState) is obfuscated too; match it by the stable lazy scope
+// instead of its release-specific short name. The lazy/grid state lives deeper and is excluded
+// by the direct-scope check.
+internal fun hasBottomPaginatorTriggerParameters(
+    parameters: List<String>,
+    stateInterfaceType: String,
+): Boolean =
+    parameters.size == 5 &&
+        parameters.count { it == stateInterfaceType } == 1 &&
+        parameters.count { isDirectDescriptorInScope(it, COMPOSE_LAZY_SCOPE) } == 1 &&
+        parameters.count { it == FUNCTION2 } == 1 &&
+        parameters.count { it == COMPOSER } == 1 &&
+        parameters.count { it == INT_DESCRIPTOR } == 1
+
 private fun resolvePagingEvent(classDefs: List<ClassDef>): ResolvedPagingEvent {
     val dispatchCandidates = classDefs.flatMap { classDef ->
         if (!classDef.type.startsWith(BOTTOM_PAGING_SCOPE)) {
@@ -527,19 +541,9 @@ private fun resolvePagingEvent(classDefs: List<ClassDef>): ResolvedPagingEvent {
     val nativeTriggerCandidates =
         Fingerprint(filters = listOf(methodCall(definingClass = stateInterface.type)))
             .matchAllOrNull().orEmpty().map { it.originalMethod }.filter { method ->
-                if (!AccessFlags.STATIC.isSet(method.accessFlags)) return@filter false
-                if (method.parameterTypes.size != 5) return@filter false
-                if (method.returnType != VOID_DESCRIPTOR) return@filter false
-                // The scroll state (LazyListState) is obfuscated too; match it by the
-                // stable lazy scope instead of its release-specific short name. The
-                // lazy/grid state lives deeper and is excluded by the direct-scope check.
-                val parameters = method.parameterDescriptors()
-                parameters.size == 5 &&
-                    parameters[0] == stateInterface.type &&
-                    isDirectDescriptorInScope(parameters[1], COMPOSE_LAZY_SCOPE) &&
-                    parameters[2] == FUNCTION2 &&
-                    parameters[3] == COMPOSER &&
-                    parameters[4] == INT_DESCRIPTOR
+                AccessFlags.STATIC.isSet(method.accessFlags) &&
+                    method.returnType == VOID_DESCRIPTOR &&
+                    hasBottomPaginatorTriggerParameters(method.parameterDescriptors(), stateInterface.type)
             }
     val nativeTrigger =
         requireExactlyOne("NewX native bottom paginator scroll trigger", nativeTriggerCandidates)

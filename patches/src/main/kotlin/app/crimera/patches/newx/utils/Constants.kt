@@ -18,6 +18,7 @@ internal object Constants {
                 AppTarget(version = "12.48.1-prod.01", minSdk = 32),
                 AppTarget(version = "12.49.0-prod.01", minSdk = 32),
                 AppTarget(version = "12.50.0-prod.01", minSdk = 32),
+                AppTarget(version = "12.51.0-prod.01", minSdk = 32),
             ),
         )
 

@@ -180,6 +180,10 @@ private fun resolvePostDetailSlotNavigationField(postDetailInit: Match): FieldRe
     ) { "${it.definingClass}->${it.name}:${it.type}" }
 }
 
+internal fun isSlotActivationParameters(parameterTypes: List<String>): Boolean =
+    parameterTypes.size == 2 &&
+        parameterTypes.toSet() == setOf(FUNCTION1_DESCRIPTOR, FUNCTION2_DESCRIPTOR)
+
 private fun resolvePostDetailSlotActivationCallIndex(
     method: Method,
     slotNavField: FieldReference,
@@ -187,7 +191,6 @@ private fun resolvePostDetailSlotActivationCallIndex(
     val instructions =
         method.implementation?.instructions?.toList()
             ?: throw PatchException("Method has no implementation: ${method.definingClass}->${method.name}")
-    val expectedParams = listOf(FUNCTION1_DESCRIPTOR, FUNCTION2_DESCRIPTOR)
     val candidates = mutableListOf<Int>()
 
     for (igetIndex in instructions.indices) {
@@ -209,7 +212,7 @@ private fun resolvePostDetailSlotActivationCallIndex(
             val method = (call as? ReferenceInstruction)?.reference as? MethodReference ?: continue
             if (method.definingClass != slotNavField.type) continue
             if (method.returnType != "V") continue
-            if (method.parameterTypes.map { it.toString() } != expectedParams) continue
+            if (!isSlotActivationParameters(method.parameterTypes.map { it.toString() })) continue
 
             val receiverReg =
                 when (call) {

@@ -90,7 +90,9 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import app.crimera.patches.newx.misc.dynamiccolor.darkSchemeEntryConstructors
 import app.crimera.patches.newx.misc.dynamiccolor.factoryResultFeedsStore
+import app.crimera.patches.newx.misc.dynamiccolor.findDarkSchemeConstructions
 import app.crimera.patches.newx.misc.dynamiccolor.injectActivatedLikeTint
 import app.crimera.patches.newx.misc.dynamiccolor.isTabSlotColors
 import app.crimera.patches.newx.misc.postoptions.resolvePostOptionsRowDelegate
@@ -103,7 +105,9 @@ import app.crimera.patches.newx.misc.postdetails.isSlotActivationParameters
 import app.crimera.patches.newx.timeline.singleParameterArrayListFieldOrNull
 import app.crimera.patches.newx.misc.drawer.requireRegistersDeadAt
 import app.crimera.patches.newx.misc.navbar.toSmaliDescriptor
+import app.crimera.patches.newx.premium.displaySettingsScopedPremiumResultIndices
 import app.crimera.patches.newx.premium.forceMediaClassDownloadableFieldOnly
+import app.crimera.patches.newx.models.hasInlineActionCollectionResultFlow
 import app.crimera.patches.newx.timeline.timelineTabsLeadingObjectCount
 import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
 
@@ -871,7 +875,7 @@ class NewXResolverLinterTest {
                 "Lfixture/Like;", "render", emptyList(), "V", AccessFlags.STATIC.value,
                 emptySet(), emptySet(), code.methodImplementation,
             ))
-            assertEquals("active", method.injectActivatedLikeTint(0).field.name)
+            assertEquals("active", method.injectActivatedLikeTint(0).field?.name)
         }
     }
 
@@ -893,6 +897,145 @@ class NewXResolverLinterTest {
             )
             assertEquals(secondary != "primary", isTabSlotColors(slot, "Lfixture/Horizon;"))
         }
+    }
+
+    @Test
+    fun `findDarkSchemeConstructions resolves both direct SGET_WIDE and R8-pruned delegating dark defaults`() {
+        val schemeType = "Lfixture/XColors;"
+        val paletteType = "Lfixture/Palette;"
+        val storing = ImmutableMethod(
+            schemeType,
+            "<init>",
+            listOf(ImmutableMethodParameter("J", emptySet(), null)),
+            "V",
+            AccessFlags.PUBLIC.value or AccessFlags.CONSTRUCTOR.value,
+            emptySet(),
+            emptySet(),
+            MethodImplementationBuilder(3).apply {
+                addInstruction("return-void".toInstruction())
+            }.methodImplementation,
+        )
+
+        fun delegatingMethod(variant: String): ImmutableMethod {
+            val code = MethodImplementationBuilder(12).apply {
+                fun add(instruction: String) = addInstruction(instruction.toInstruction())
+                // p0 = v10, p1 = v11
+                if (variant == "externalBypass") {
+                    add("const/4 v1, 0x0")
+                    addInstruction(BuilderInstruction21t(Opcode.IF_EQZ, 1, getLabel("dark")))
+                }
+                add("move/from16 v0, v11")
+                add("and-int/lit8 v1, v0, 0x1")
+                addInstruction(BuilderInstruction21t(Opcode.IF_EQZ, 1, getLabel("dark")))
+                add("const-wide/16 v8, 0x1")
+                addInstruction(BuilderInstruction10t(Opcode.GOTO, getLabel("after")))
+                addLabel("dark")
+                add("const-wide/16 v4, 0x2")
+                add("move-wide v8, v4")
+                addLabel("after")
+                if (variant == "overwriteAfterMerge") {
+                    add("const-wide/16 v8, 0x0")
+                }
+                add("move-object/from16 v7, v10")
+                add("invoke-direct/range {v7 .. v9}, $schemeType-><init>(J)V")
+                add("return-void")
+            }.methodImplementation
+            return ImmutableMethod(
+                schemeType,
+                "<init>",
+                listOf(ImmutableMethodParameter("I", emptySet(), null)),
+                "V",
+                AccessFlags.PUBLIC.value or AccessFlags.CONSTRUCTOR.value,
+                emptySet(),
+                emptySet(),
+                code,
+            )
+        }
+
+        val clinitPruned = ImmutableMethod(
+            schemeType,
+            "<clinit>",
+            emptyList(),
+            "V",
+            AccessFlags.STATIC.value or AccessFlags.CONSTRUCTOR.value,
+            emptySet(),
+            emptySet(),
+            MethodImplementationBuilder(4).apply {
+                fun add(instruction: String) = addInstruction(instruction.toInstruction())
+                add("new-instance v0, $schemeType")
+                add("const/4 v1, -0x1")
+                add("invoke-direct/range {v0 .. v1}, $schemeType-><init>(I)V")
+                add("sput-object v0, $schemeType->LIGHT:$schemeType")
+                add("new-instance v1, $schemeType")
+                add("const/4 v2, 0x2")
+                add("invoke-direct/range {v1 .. v2}, $schemeType-><init>(I)V")
+                add("sput-object v1, $schemeType->DARK:$schemeType")
+                add("return-void")
+            }.methodImplementation,
+        )
+
+        val validDelegating = delegatingMethod("valid")
+        val prunedEntries = darkSchemeEntryConstructors(listOf(storing, validDelegating), storing)
+        assertEquals(listOf(storing, validDelegating), prunedEntries)
+        val prunedMatches = clinitPruned.findDarkSchemeConstructions(schemeType, storing, prunedEntries)
+        assertEquals(1, prunedMatches.size)
+        assertEquals(validDelegating.toString(), prunedMatches.single().targetMethodSignature)
+        assertEquals(8, prunedMatches.single().colorRegister)
+        assertEquals(
+            validDelegating.implementation!!.instructions.indexOfFirst { it.opcode == Opcode.MOVE_OBJECT_FROM16 },
+            prunedMatches.single().insertIndex,
+        )
+
+        for (badVariant in listOf("overwriteAfterMerge", "externalBypass")) {
+            val badDelegating = delegatingMethod(badVariant)
+            val entries = darkSchemeEntryConstructors(listOf(storing, badDelegating), storing)
+            assertEquals(emptyList(), clinitPruned.findDarkSchemeConstructions(schemeType, storing, entries), badVariant)
+        }
+
+        val directDark = ImmutableMethod(
+            schemeType,
+            "<init>",
+            listOf("J", "I").map { ImmutableMethodParameter(it, emptySet(), null) },
+            "V",
+            AccessFlags.PUBLIC.value or AccessFlags.CONSTRUCTOR.value,
+            emptySet(),
+            emptySet(),
+            MethodImplementationBuilder(6).apply {
+                // p0 = v2, p1 = v3..v4, p2 = v5
+                addInstruction("and-int/lit8 v0, v5, 0x1".toInstruction())
+                addInstruction(BuilderInstruction21t(Opcode.IF_EQZ, 0, getLabel("done")))
+                addLabel("done")
+                addInstruction("invoke-direct/range {v2 .. v4}, $schemeType-><init>(J)V".toInstruction())
+                addInstruction("return-void".toInstruction())
+            }.methodImplementation,
+        )
+        val clinitDirect = ImmutableMethod(
+            schemeType,
+            "<clinit>",
+            emptyList(),
+            "V",
+            AccessFlags.STATIC.value or AccessFlags.CONSTRUCTOR.value,
+            emptySet(),
+            emptySet(),
+            MethodImplementationBuilder(5).apply {
+                fun add(instruction: String) = addInstruction(instruction.toInstruction())
+                add("new-instance v0, $schemeType")
+                add("sget-wide v1, $paletteType->dark:J")
+                add("const/4 v3, 0x0")
+                add("invoke-direct/range {v0 .. v3}, $schemeType-><init>(JI)V")
+                add("sput-object v0, $schemeType->DARK:$schemeType")
+                add("return-void")
+            }.methodImplementation,
+        )
+        val directMatches = clinitDirect.findDarkSchemeConstructions(
+            schemeType,
+            storing,
+            darkSchemeEntryConstructors(listOf(storing, directDark), storing),
+        )
+        assertEquals(1, directMatches.size)
+        assertEquals(clinitDirect.toString(), directMatches.single().targetMethodSignature)
+        assertEquals(1, directMatches.single().colorRegister)
+        assertEquals(3, directMatches.single().insertIndex)
     }
 
     @Test
@@ -3985,6 +4128,158 @@ class NewXResolverLinterTest {
                 }.methodImplementation,
             )
         assertNull(ambiguousMethod.singleParameterArrayListFieldOrNull())
+    }
+
+    @Test
+    fun `timeline tabs renderer accepts four flags and two trailing ints in 12_52_0`() {
+        val pages = "Lcom/arkivanov/decompose/router/pages/a;"
+        val pagerState = "Landroidx/compose/foundation/pager/k0;"
+        val fn1 = "Lkotlin/jvm/functions/Function1;"
+        val fn0 = "Lkotlin/jvm/functions/Function0;"
+        val modifier = "Landroidx/compose/ui/Modifier;"
+        val composer = "Landroidx/compose/runtime/Composer;"
+        val tabsState = "Lcom/x/ui/common/tabs/c0;"
+
+        assertEquals(
+            1,
+            timelineTabsLeadingObjectCount(
+                listOf(pages, fn1, fn1, "Z", "Z", "Z", "Z", fn0, modifier, composer, "I"),
+            ),
+        )
+        assertEquals(
+            2,
+            timelineTabsLeadingObjectCount(
+                listOf(pages, pagerState, fn1, fn1, "Z", "Z", "Z", "Z", tabsState, fn0, modifier, composer, "I", "I"),
+            ),
+        )
+        assertNull(
+            timelineTabsLeadingObjectCount(
+                listOf(pages, pagerState, fn1, fn1, "Z", "Z", "Z", "Z", "Z", tabsState, fn0, modifier, composer, "I", "I"),
+            ),
+        )
+    }
+
+    @Test
+    fun `media inline-composer factory gate resolves composer parameter in R8-merged constructor`() {
+        val owner = "Lcom/x/dms/MergedFixture;"
+        val mediaDep = "Lcom/x/media/p;"
+        val composerFactory = "Lcom/x/composer/minimal/k;"
+        val instructions =
+            MethodImplementationBuilder(12).apply {
+                addInstruction("move-object/from16 v3, v11".toInstruction())
+                addInstruction(BuilderInstruction21t(Opcode.IF_EQZ, 3, getLabel("skip")))
+                addInstruction("const-string v4, \"inline-composer-slot\"".toInstruction())
+                addLabel("skip")
+                addInstruction("return-void".toInstruction())
+            }.methodImplementation.instructions.toList()
+
+        assertEquals(
+            MediaInlineComposerFactoryGate(ifEqzIndex = 1, factoryRegister = 3),
+            resolveMediaInlineComposerFactoryGate(
+                ownerType = owner,
+                instructions = instructions,
+                parameterTypes = listOf(mediaDep, composerFactory, "Ljava/lang/String;"),
+                p0Register = 9,
+            ),
+        )
+    }
+
+    @Test
+    fun `module divider selection accepts 5-arg LazyListScope c and 3-arg interface item`() {
+        val dividerInstructions5 =
+            listOf(
+                "const/4 v0, 0x0".toInstruction(),
+                "new-instance v1, Lfixture/DividerAdapter;".toInstruction(),
+                "const/16 v2, 0x7".toInstruction(),
+                "invoke-direct {v1, v3, v2}, Lfixture/DividerAdapter;-><init>(Ljava/lang/Object;B)V".toInstruction(),
+                "new-instance v4, Landroidx/compose/runtime/internal/g;".toInstruction(),
+                "const/4 v5, 0x1".toInstruction(),
+                "invoke-direct {v4, v5, v6, v1}, Landroidx/compose/runtime/internal/g;-><init>(IZLjava/lang/Object;)V".toInstruction(),
+                "const/4 v7, 0x1".toInstruction(),
+                "invoke-static {v8, v0, v9, v4, v7}, Landroidx/compose/foundation/lazy/d0;->c(Landroidx/compose/foundation/lazy/d0;Ljava/lang/String;Ljava/lang/Object;Lkotlin/jvm/functions/Function3;I)V".toInstruction(),
+            )
+        assertEquals(listOf(8), dividerInstructions5.timelineModuleDividerItemIndices(::dividerAdapterCaseBlock))
+
+        val dividerInstructionsInterface =
+            listOf(
+                "const/4 v0, 0x0".toInstruction(),
+                "new-instance v1, Lfixture/DividerAdapter;".toInstruction(),
+                "const/16 v2, 0x7".toInstruction(),
+                "invoke-direct {v1, v3, v2}, Lfixture/DividerAdapter;-><init>(Ljava/lang/Object;B)V".toInstruction(),
+                "new-instance v4, Landroidx/compose/runtime/internal/g;".toInstruction(),
+                "const/4 v5, 0x1".toInstruction(),
+                "invoke-direct {v4, v5, v6, v1}, Landroidx/compose/runtime/internal/g;-><init>(IZLjava/lang/Object;)V".toInstruction(),
+                "invoke-interface {v8, v0, v9, v4}, Landroidx/compose/foundation/lazy/d0;->a(Ljava/lang/Object;Ljava/lang/Object;Lkotlin/jvm/functions/Function3;)V".toInstruction(),
+            )
+        assertEquals(listOf(7), dividerInstructionsInterface.timelineModuleDividerItemIndices(::dividerAdapterCaseBlock))
+    }
+
+    @Test
+    fun `display settings scoped premium indices isolate accessibility display arm inside merged holder`() {
+        val holder = "Lcom/x/dms/repository/f;"
+        val displayCtrl = "Lcom/x/settings/accessibility/display/c;"
+        val offlineCtrl = "Lcom/x/offline/hub/h;"
+        val impl =
+            MethodImplementationBuilder(10).apply {
+                addInstruction("check-cast v1, Ljava/lang/Boolean;".toInstruction())
+                addInstruction("invoke-virtual {v1}, Ljava/lang/Boolean;->booleanValue()Z".toInstruction())
+                addInstruction("move-result v1".toInstruction())
+                addInstruction("check-cast v2, Lkotlin/coroutines/Continuation;".toInstruction())
+                addInstruction("new-instance v0, $holder".toInstruction())
+                addInstruction("check-cast v3, $displayCtrl".toInstruction())
+                addInstruction("iput-boolean v1, v0, $holder->u:Z".toInstruction())
+                addInstruction("return-object v0".toInstruction())
+                addInstruction("check-cast v4, Ljava/lang/Boolean;".toInstruction())
+                addInstruction("invoke-virtual {v4}, Ljava/lang/Boolean;->booleanValue()Z".toInstruction())
+                addInstruction("move-result v4".toInstruction())
+                addInstruction("check-cast v5, Lkotlin/coroutines/Continuation;".toInstruction())
+                addInstruction("new-instance v0, $holder".toInstruction())
+                addInstruction("check-cast v6, $offlineCtrl".toInstruction())
+                addInstruction("iput-boolean v4, v0, $holder->u:Z".toInstruction())
+                addInstruction("return-object v0".toInstruction())
+            }.methodImplementation
+        assertEquals(
+            listOf(1),
+            displaySettingsScopedPremiumResultIndices(impl.instructions.toList(), holder),
+        )
+    }
+
+    @Test
+    fun `inline action collection flow preserves cast entry alias across sibling new-instance branch`() {
+        val presenter = "Lcom/x/inlineactionbar/Presenter;"
+        val collection = "Lkotlinx/collections/immutable/ImmutableList;"
+        val entry = "Lcom/x/models/Entry;"
+        val method =
+            ImmutableMethod(
+                presenter,
+                "mapEntries",
+                listOf(ImmutableMethodParameter("Ljava/lang/Object;", emptySet(), null)),
+                "V",
+                AccessFlags.PUBLIC.value,
+                emptySet<ImmutableAnnotation>(),
+                emptySet<HiddenApiRestriction>(),
+                MethodImplementationBuilder(6).apply {
+                    addInstruction("invoke-interface {v5}, $presenter->actions()$collection".toInstruction())
+                    addInstruction("move-result-object v0".toInstruction())
+                    addInstruction("invoke-interface {v0}, Ljava/lang/Iterable;->iterator()Ljava/util/Iterator;".toInstruction())
+                    addInstruction("move-result-object v0".toInstruction())
+                    addInstruction("invoke-interface {v0}, Ljava/util/Iterator;->next()Ljava/lang/Object;".toInstruction())
+                    addInstruction("move-result-object v1".toInstruction())
+                    addInstruction("check-cast v1, $entry".toInstruction())
+                    addInstruction(BuilderInstruction21t(Opcode.IF_EQZ, 2, getLabel("copy_branch")))
+                    addInstruction("new-instance v3, $entry".toInstruction())
+                    addInstruction("invoke-direct {v3}, $entry-><init>()V".toInstruction())
+                    addInstruction("move-object v1, v3".toInstruction())
+                    addInstruction(BuilderInstruction10t(Opcode.GOTO, getLabel("merge")))
+                    addLabel("copy_branch")
+                    addInstruction("invoke-static {v1}, $entry->copy($entry)$entry".toInstruction())
+                    addInstruction("move-result-object v1".toInstruction())
+                    addLabel("merge")
+                    addInstruction("invoke-virtual {v4, v1}, Ljava/util/ArrayList;->add(Ljava/lang/Object;)Z".toInstruction())
+                    addInstruction("return-void".toInstruction())
+                }.methodImplementation,
+            )
+        assertTrue(method.hasInlineActionCollectionResultFlow(presenter, collection, entry))
     }
 
     private fun lint(source: String): List<ResolverLinter.Finding> =

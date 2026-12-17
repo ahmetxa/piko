@@ -66,11 +66,33 @@ private val VERTICAL_PAGER_PARAMETERS_17 =
         "I",
     )
 
+private val VERTICAL_PAGER_PARAMETERS_18 =
+    listOf(
+        PAGER_PARAMETER_PREFIX,
+        MODIFIER_DESCRIPTOR,
+        LAYOUT_PARAMETER_PREFIX,
+        PAGER_PARAMETER_PREFIX,
+        "I",
+        UI_PARAMETER_PREFIX,
+        SNAPPING_PARAMETER_PREFIX,
+        "Z",
+        FUNCTION1_DESCRIPTOR,
+        "L",
+        SNAPPING_PARAMETER_PREFIX,
+        FOUNDATION_PARAMETER_PREFIX,
+        PAGER_PARAMETER_PREFIX,
+        FUNCTION4_DESCRIPTOR,
+        COMPOSER_DESCRIPTOR,
+        "I",
+        "I",
+        "I",
+    )
+
 private const val GESTURES_CLASS_PREFIX = "Landroidx/compose/foundation/gestures/"
 
-private object VerticalPager17Fingerprint : Fingerprint(
+private fun verticalPagerFingerprint(parameterPrefixes: List<String>) = Fingerprint(
     returnType = "V",
-    parameters = VERTICAL_PAGER_PARAMETERS_17,
+    parameters = parameterPrefixes,
     filters = listOf(
         // Orientation.Vertical
         fieldAccess(
@@ -84,6 +106,9 @@ private object VerticalPager17Fingerprint : Fingerprint(
             method.parameterTypes[9].startsWith(PAGER_PARAMETER_PREFIX)
     },
 )
+
+private val VerticalPager17Fingerprint = verticalPagerFingerprint(VERTICAL_PAGER_PARAMETERS_17)
+private val VerticalPager18Fingerprint = verticalPagerFingerprint(VERTICAL_PAGER_PARAMETERS_18)
 
 private fun patchVerticalPager(
     match: Match,
@@ -164,7 +189,11 @@ val newXDisableVideoScrollingPatch =
             )
 
         execute {
-            val matches = VerticalPager17Fingerprint.scopedMatchAllOrNull().orEmpty()
+            val matches =
+                (
+                    VerticalPager17Fingerprint.scopedMatchAllOrNull().orEmpty() +
+                        VerticalPager18Fingerprint.scopedMatchAllOrNull().orEmpty()
+                ).distinctBy { it.originalMethod.toString() }
             if (matches.size != 1) {
                 throw PatchException(
                     "Expected one NewX VerticalPager implementation, found ${matches.size}: " +

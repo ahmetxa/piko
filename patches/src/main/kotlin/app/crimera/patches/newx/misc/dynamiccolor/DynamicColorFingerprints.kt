@@ -27,10 +27,6 @@ internal object HorizonThemePaletteProviderFingerprint : Fingerprint(
         opcode(Opcode.INVOKE_VIRTUAL),
         opcode(Opcode.MOVE_RESULT_OBJECT),
         opcode(Opcode.CHECK_CAST),
-        opcode(Opcode.SGET_OBJECT),
-        opcode(Opcode.INVOKE_VIRTUAL),
-        opcode(Opcode.MOVE_RESULT_OBJECT),
-        opcode(Opcode.CHECK_CAST),
     ),
 )
 
@@ -47,9 +43,6 @@ internal object NewXDynamicColorPaletteProviderFingerprint : Fingerprint(
         opcode(Opcode.MOVE_RESULT),
         opcode(Opcode.AGET),
         opcode(Opcode.SGET_OBJECT),
-        opcode(Opcode.INVOKE_VIRTUAL),
-        opcode(Opcode.MOVE_RESULT_OBJECT),
-        opcode(Opcode.CHECK_CAST),
         opcode(Opcode.INVOKE_VIRTUAL),
         opcode(Opcode.MOVE_RESULT_OBJECT),
         opcode(Opcode.CHECK_CAST),

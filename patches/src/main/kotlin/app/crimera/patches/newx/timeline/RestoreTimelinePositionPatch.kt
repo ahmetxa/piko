@@ -93,6 +93,7 @@ private const val CONSUME_ANCHOR_DESCRIPTOR =
     "$TIMELINE_POSITION_STORE_DESCRIPTOR->consumeAnchor(${ENUM_DESCRIPTOR}${STRING_DESCRIPTOR}JI)[I"
 private const val RECORD_ANCHOR_SEARCH_DESCRIPTOR =
     "$TIMELINE_POSITION_STORE_DESCRIPTOR->recordAnchorSearch(IJZ)V"
+private val LAZY_LIST_SCROLL_METHOD_NAMES = setOf("i", "j")
 private const val STRING_EQUALS_DESCRIPTOR = "$STRING_DESCRIPTOR->equals($OBJECT_DESCRIPTOR)Z"
 private const val LONG_COMPARE_DESCRIPTOR = "Ljava/lang/Long;->compare(JJ)I"
 private const val SETTING_READ_DESCRIPTOR =
@@ -1418,7 +1419,7 @@ val restoreTimelinePositionPatch =
                             }
                             val scrollReference = scrollInvoke.getReference<MethodReference>()
                                 ?: return@instructionLoop
-                            if (scrollReference.name != "i" ||
+                            if (scrollReference.name !in LAZY_LIST_SCROLL_METHOD_NAMES ||
                                 scrollReference.parameterTypes.map(CharSequence::toString) != listOf("I", "I") ||
                                 scrollReference.returnType != "V"
                             ) {

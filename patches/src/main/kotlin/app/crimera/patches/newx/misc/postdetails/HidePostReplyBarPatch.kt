@@ -20,6 +20,7 @@ import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.string
 import app.morphe.patcher.util.numberOfParameterRegisters
+import app.morphe.patcher.util.p0Register
 import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
 import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
 import app.morphe.util.cloneMutable
@@ -55,6 +56,8 @@ internal data class MediaInlineComposerFactoryGate(
 internal fun resolveMediaInlineComposerFactoryGate(
     ownerType: String,
     instructions: List<Instruction>,
+    parameterTypes: List<CharSequence> = emptyList(),
+    p0Register: Int? = null,
 ): MediaInlineComposerFactoryGate {
     val offsets = IntArray(instructions.size)
     var runningOffset = 0
@@ -72,6 +75,22 @@ internal fun resolveMediaInlineComposerFactoryGate(
                     (insn as? ReferenceInstruction)?.reference?.toString() == INLINE_COMPOSER_SLOT_TAG
             },
         ) { "index=$it" }
+
+    val composerParamRegisters =
+        if (p0Register != null && parameterTypes.isNotEmpty()) {
+            buildList {
+                var register = p0Register + 1
+                for (parameter in parameterTypes) {
+                    val typeName = parameter.toString()
+                    if (typeName.startsWith(COMPOSER_PACKAGE_PREFIX)) {
+                        add(register)
+                    }
+                    register += if (typeName == "J" || typeName == "D") 2 else 1
+                }
+            }
+        } else {
+            emptyList()
+        }
 
     val candidates = mutableListOf<MediaInlineComposerFactoryGate>()
     for (ifIdx in 0 until stringIndex) {
@@ -95,7 +114,11 @@ internal fun resolveMediaInlineComposerFactoryGate(
                         factoryReg,
                     )
             }
-        if (hasProvenFactoryLoad) {
+        val hasProvenFactoryParameter =
+            composerParamRegisters.any { paramReg ->
+                instructions.valueReachesRegister(-1, paramReg, ifIdx, factoryReg)
+            }
+        if (hasProvenFactoryLoad || hasProvenFactoryParameter) {
             candidates += MediaInlineComposerFactoryGate(ifEqzIndex = ifIdx, factoryRegister = factoryReg)
         }
     }
@@ -322,7 +345,12 @@ val newXHidePostReplyBarPatch =
             val mediaInit =
                 requireExactlyOne(
                     "NewX Media inline-composer-slot constructor",
-                    slotMatches.filter { it.classDef.type.startsWith("Lcom/x/media/") },
+                    slotMatches.filter { match ->
+                        match.classDef.type.startsWith("Lcom/x/media/") ||
+                            match.method.parameterTypes.any { param ->
+                                param.toString().startsWith("Lcom/x/media/")
+                            }
+                    },
                 ) { it.classDef.type }
             val mediaOwner = mutableClassDefBy(mediaInit.classDef.type)
             val (expandedMediaInit, mediaSettingRegister) =
@@ -331,6 +359,8 @@ val newXHidePostReplyBarPatch =
                 resolveMediaInlineComposerFactoryGate(
                     ownerType = mediaInit.classDef.type,
                     instructions = expandedMediaInit.instructions.toList(),
+                    parameterTypes = expandedMediaInit.parameterTypes,
+                    p0Register = expandedMediaInit.p0Register,
                 )
             if (gate.factoryRegister !in 0..15) {
                 throw PatchException(

@@ -43,13 +43,14 @@ private val TIMELINE_TABS_CALLBACK_PREFIX =
         FUNCTION_ONE_DESCRIPTOR,
         FUNCTION_ONE_DESCRIPTOR,
     )
-private val TIMELINE_TABS_TAIL =
+private val TIMELINE_TABS_TAIL_PREFIX =
     listOf(
         FUNCTION_ZERO_DESCRIPTOR,
         MODIFIER_DESCRIPTOR,
         COMPOSER_DESCRIPTOR,
-        INTEGER_DESCRIPTOR,
     )
+
+private val TIMELINE_TABS_TRAILING_INT_COUNTS = 1..2
 
 // Leading page parameters. The two renderer variants differ only by the presence of the pager
 // state, so this count is the variant key instead of the total parameter size, which now
@@ -57,7 +58,7 @@ private val TIMELINE_TABS_TAIL =
 private val TIMELINE_TABS_LEADING_OBJECT_COUNTS = 1..2
 
 // Boolean flag slots between the callback prefix and the trailing group.
-private const val TIMELINE_TABS_FLAG_COUNT = 3
+private val TIMELINE_TABS_FLAG_COUNTS = 3..4
 
 private val TIMELINE_ADD_TAB_PARAMETERS =
     listOf(
@@ -174,17 +175,27 @@ private fun hasTimelineTabsParameters(
 
     val callbackStart = leadingObjects
     val flagStart = callbackStart + TIMELINE_TABS_CALLBACK_PREFIX.size
-    val flagEnd = flagStart + TIMELINE_TABS_FLAG_COUNT
-    val tailStart = parameters.size - TIMELINE_TABS_TAIL.size
-    if (flagEnd > tailStart) return false
+    if (flagStart > parameters.size) return false
     if (parameters.subList(callbackStart, flagStart) != TIMELINE_TABS_CALLBACK_PREFIX) return false
-    if (parameters.subList(flagStart, flagEnd).any { it != BOOLEAN_DESCRIPTOR }) return false
-    val extraMiddle = parameters.subList(flagEnd, tailStart)
-    if (extraMiddle.size > 1) return false
-    if (extraMiddle.size == 1 && !(extraMiddle[0].startsWith(COMMON_TABS_SCOPE) && extraMiddle[0].endsWith(';'))) {
-        return false
+
+    for (flagCount in TIMELINE_TABS_FLAG_COUNTS) {
+        val flagEnd = flagStart + flagCount
+        if (flagEnd > parameters.size) continue
+        if (parameters.subList(flagStart, flagEnd).any { it != BOOLEAN_DESCRIPTOR }) continue
+
+        for (trailingIntCount in TIMELINE_TABS_TRAILING_INT_COUNTS) {
+            val tailStart = parameters.size - TIMELINE_TABS_TAIL_PREFIX.size - trailingIntCount
+            if (flagEnd > tailStart) continue
+            val extraMiddle = parameters.subList(flagEnd, tailStart)
+            if (extraMiddle.size > 1) continue
+            if (extraMiddle.size == 1 && !(extraMiddle[0].startsWith(COMMON_TABS_SCOPE) && extraMiddle[0].endsWith(';'))) {
+                continue
+            }
+            val expectedTail = TIMELINE_TABS_TAIL_PREFIX + List(trailingIntCount) { INTEGER_DESCRIPTOR }
+            if (parameters.subList(tailStart, parameters.size) == expectedTail) return true
+        }
     }
-    return parameters.subList(tailStart, parameters.size) == TIMELINE_TABS_TAIL
+    return false
 }
 
 private fun Instruction.isTimelineTabsComposeCall(): Boolean {

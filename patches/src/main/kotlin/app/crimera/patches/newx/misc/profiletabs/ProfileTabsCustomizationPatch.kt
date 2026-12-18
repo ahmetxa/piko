@@ -56,9 +56,9 @@ private const val PROFILE_TAB_REGISTER_DESCRIPTOR =
     "$PROFILE_TABS_CATALOG_DESCRIPTOR->registerTab(${STRING_DESCRIPTOR}I)V"
 
 /**
- * Feature-switch literals that exist only in the profile page builder's tab-list arm. Each one is
- * unique in the APK, and the method has to contain all three, so a relocated builder still
- * resolves and a split builder fails closed instead of matching a partial shape.
+ * Feature-switch literals that exist only in the profile page builder's tab-list arm. Both are
+ * unique in the APK, and the method has to contain both, so a relocated builder still resolves and
+ * a split builder fails closed instead of matching a partial shape.
  */
 private val PROFILE_TAB_STABLE_STRINGS =
     listOf(

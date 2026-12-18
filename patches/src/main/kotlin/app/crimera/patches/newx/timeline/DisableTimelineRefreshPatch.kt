@@ -99,63 +99,31 @@ private object NewXMainActivityOnNewIntentFingerprint : Fingerprint(
 )
 
 private const val HOME_TABBED_PACKAGE = "Lcom/x/home/tabbed/"
-private const val FOREGROUND_REFRESH_TIMEOUT_KEY = "timeline_auto_refresh_on_foreground_timeout_millis"
-private const val TITLE_TAP_REFRESH_KEY = "home_timeline_navigation_tap_to_refresh_at_top_enabled"
 private const val COMPARABLE_TIME_MARK_DESCRIPTOR = "Lkotlin/time/ComparableTimeMark;"
-
-// Through 12.43 the home Back handler refreshed For You after this timeout.
-private object NewXHomeReselectFingerprint : Fingerprint(
-    definingClass = HOME_TABBED_PACKAGE,
-    parameters = listOf("Z", "Z"),
-    returnType = "Z",
-    filters =
-        listOf(
-            string(FOREGROUND_REFRESH_TIMEOUT_KEY),
-            methodCall(
-                opcode = Opcode.INVOKE_INTERFACE,
-                name = "getInt",
-                parameters = listOf("Ljava/lang/String;", "I"),
-                returnType = "I",
-            ),
-            opcode(Opcode.MOVE_RESULT, MatchAfterImmediately()),
-        ),
-)
+private const val TIME_SOURCE_WITH_COMPARABLE_MARKS_DESCRIPTOR = "Lkotlin/time/TimeSource\$WithComparableMarks;"
 
 private object NewXHomeBackRefreshAnalyticsFingerprint : Fingerprint(
     filters = listOf(string("onBackRefreshForYou")),
 )
 
-// 12.45 replaced the Back timeout with a user double tap on the home title, gated by this switch.
+// 12.45 replaced the Back timeout with a user double tap on the home title tracked by a
+// ComparableTimeMark window on the tabbed home controller (the rollout flag retired in 12.49).
 private object NewXHomeTitleTapRefreshFingerprint : Fingerprint(
     definingClass = HOME_TABBED_PACKAGE,
     returnType = "V",
     filters =
         listOf(
-            string(TITLE_TAP_REFRESH_KEY),
             methodCall(
                 opcode = Opcode.INVOKE_INTERFACE,
-                name = "getBoolean",
-                parameters = listOf("Ljava/lang/String;", "Z"),
-                returnType = "Z",
+                definingClass = TIME_SOURCE_WITH_COMPARABLE_MARKS_DESCRIPTOR,
+                parameters = emptyList(),
+                returnType = COMPARABLE_TIME_MARK_DESCRIPTOR,
             ),
-            opcode(Opcode.MOVE_RESULT, MatchAfterImmediately()),
-        ),
-)
-
-// 12.49.0 graduated the double-tap title refresh window unconditionally without the rollout switch.
-private object NewXHomeTitleTapWindowFingerprint : Fingerprint(
-    definingClass = HOME_TABBED_PACKAGE,
-    returnType = "V",
-    filters =
-        listOf(
-            methodCall(definingClass = "Lkotlin/time/TimeSource\$WithComparableMarks;"),
-            fieldAccess(
-                opcode = Opcode.IGET_OBJECT,
-                type = COMPARABLE_TIME_MARK_DESCRIPTOR,
-            ),
-            fieldAccess(
-                opcode = Opcode.IPUT_OBJECT,
-                type = COMPARABLE_TIME_MARK_DESCRIPTOR,
+            methodCall(
+                opcode = Opcode.INVOKE_INTERFACE,
+                definingClass = COMPARABLE_TIME_MARK_DESCRIPTOR,
+                parameters = listOf(COMPARABLE_TIME_MARK_DESCRIPTOR),
+                returnType = "J",
             ),
         ),
 )
@@ -172,13 +140,9 @@ private fun requireReplacedHomeBackRefresh() {
                 backRefreshAnalytics.joinToString { it.originalMethod.toString() },
         )
     }
-    val titleTapMatches =
-        NewXHomeTitleTapRefreshFingerprint.scopedMatchAllOrNull().orEmpty().ifEmpty {
-            NewXHomeTitleTapWindowFingerprint.scopedMatchAll()
-        }
     val titleTap = requireExactlyOne(
         "NewX home title-tap refresh handler",
-        titleTapMatches.map { it.originalMethod },
+        NewXHomeTitleTapRefreshFingerprint.scopedMatchAll().map { it.originalMethod },
     )
     val titleTapCode = titleTap.implementation?.instructions?.toList().orEmpty()
     val tapWindowField = requireExactlyOne(
@@ -340,30 +304,7 @@ val disableTimelineRefreshPatch =
                 }
             }
 
-            val homeReselect = requireAtMostOne(
-                "NewX home Back refresh handler",
-                NewXHomeReselectFingerprint.scopedMatchAllOrNull().orEmpty(),
-            )
-            if (homeReselect == null) requireReplacedHomeBackRefresh()
-            homeReselect?.method?.apply {
-                val method = this
-                val read =
-                    disableTimelineRefresh.injectRead(
-                        method = this,
-                        index = 0,
-                        registerConstraint = SettingReadRegisterConstraint.FOUR_BIT,
-                    )
-                // Every path into the handler has to pass the toggle check: a branch that used to
-                // land on the first instruction would otherwise bypass the guard.
-                method.insertHook(
-                    index = read.nextIndex,
-                    relocateBranchTargets = true,
-                ) {
-                    ifEqz(read.register, Target.Original)
-                    constInt(read.register, 0)
-                    returnValue(read.register)
-                }
-            }
+            requireReplacedHomeBackRefresh()
 
             val autoRefreshEventMatches = NewXUrtAutoRefreshEventFingerprint.scopedMatchAll()
             if (autoRefreshEventMatches.size != 1) {

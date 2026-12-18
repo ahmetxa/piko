@@ -649,7 +649,7 @@ private fun Method.timelineModuleLazyHelpers(): List<Method> {
     }
 }
 
-private fun resolveTimelineModuleDividerOwner(builderMethod: Method): Method {
+private fun resolveTimelineModuleDividerTargets(builderMethod: Method): List<TimelineModuleDividerTarget> {
     val candidateMethods = listOf(builderMethod) + builderMethod.timelineModuleLazyHelpers()
     val targets =
         candidateMethods.flatMap { candidate ->
@@ -661,12 +661,11 @@ private fun resolveTimelineModuleDividerOwner(builderMethod: Method): Method {
             }
         }
     if (targets.isEmpty()) {
-        throw PatchException("Expected at least one NewX timeline module divider item, found 0")
+        throw PatchException(
+            "Expected at least one NewX timeline module divider item in $builderMethod",
+        )
     }
-    return requireExactlyOne(
-        label = "NewX timeline module divider owner",
-        candidates = targets.map { it.method }.distinctBy { it.toString() },
-    ) { it.toString() }
+    return targets
 }
 
 private fun patchTimelineModuleDividers(
@@ -677,50 +676,59 @@ private fun patchTimelineModuleDividers(
             label = "NewX timeline module builder",
             candidates = NewXTimelineModuleBuilderFingerprint.scopedMatchAllOrNull().orEmpty(),
         )
-    val originalMethod = resolveTimelineModuleDividerOwner(builder.originalMethod)
-    val originalRegisterCount =
-        originalMethod.implementation?.registerCount
-            ?: throw PatchException("NewX timeline module divider owner has no implementation")
-    val owner = mutableClassDefBy(originalMethod.definingClass)
-    val mutableOriginal =
-        requireExactlyOne(
-            label = "NewX mutable timeline module divider owner",
-            candidates = owner.methods.filter { method ->
-                method.name == originalMethod.name &&
-                    method.returnType == originalMethod.returnType &&
-                    method.parameterTypes.map(CharSequence::toString) ==
-                    originalMethod.parameterTypes.map(CharSequence::toString)
-            },
-        )
-    val method =
-        mutableOriginal.cloneMutable(
-            additionalRegisters = mutableOriginal.numberOfParameterRegisters + 2,
-        )
-    owner.methods.remove(mutableOriginal)
-    owner.methods.add(method)
+    val targets = resolveTimelineModuleDividerTargets(builder.originalMethod)
+    targets
+        .groupBy { target -> "${target.method.definingClass}->${target.method.name}(${target.method.parameterTypes.joinToString("")})${target.method.returnType}" }
+        .values
+        .forEach { groupTargets ->
+            val originalMethod = groupTargets.first().method
+            val originalRegisterCount =
+                originalMethod.implementation?.registerCount
+                    ?: throw PatchException("NewX timeline module divider owner has no implementation")
+            val owner = mutableClassDefBy(originalMethod.definingClass)
+            val mutableOriginal =
+                requireExactlyOne(
+                    label = "NewX mutable timeline module divider owner",
+                    candidates = owner.methods.filter { method ->
+                        method.name == originalMethod.name &&
+                            method.returnType == originalMethod.returnType &&
+                            method.parameterTypes.map(CharSequence::toString) ==
+                            originalMethod.parameterTypes.map(CharSequence::toString)
+                    },
+                )
+            val method =
+                mutableOriginal.cloneMutable(
+                    additionalRegisters = mutableOriginal.numberOfParameterRegisters + 2,
+                )
+            owner.methods.remove(mutableOriginal)
+            owner.methods.add(method)
 
-    // cloneMutable prepends parameter-preserving moves, shifting instruction indices.
-    val callIndices =
-        method.instructions.toList().timelineModuleDividerItemIndices { adapterType, discriminator ->
-            dividerLambdaCaseBlock(adapterType, discriminator)
+            // cloneMutable prepends parameter-preserving moves, shifting instruction indices.
+            val callIndices =
+                method.instructions.toList().timelineModuleDividerItemIndices { adapterType, discriminator ->
+                    dividerLambdaCaseBlock(adapterType, discriminator)
+                }
+            if (callIndices.size != groupTargets.size) {
+                throw PatchException(
+                    "Expected ${groupTargets.size} NewX timeline module divider item(s) after clone " +
+                        "in $originalMethod, found ${callIndices.size}: $callIndices",
+                )
+            }
+            val settingRegister = originalRegisterCount
+            callIndices.sortedDescending().forEach { callIndex ->
+                val read =
+                    setting.injectReadWithDefault(
+                        method = method,
+                        index = callIndex,
+                        defaultValue = false,
+                        registerRange = settingRegister..settingRegister + 1,
+                    )
+                method.insertHook(index = read.nextIndex, relocateBranchTargets = false) {
+                    // Skip the divider call (the original instruction) when the setting is enabled.
+                    ifNez(read.register, Target.AfterOriginal(1))
+                }
+            }
         }
-    if (callIndices.isEmpty()) {
-        throw PatchException("NewX timeline module divider item disappeared after clone in $method")
-    }
-    val settingRegister = originalRegisterCount
-    for (callIndex in callIndices.sortedDescending()) {
-        val read =
-            setting.injectReadWithDefault(
-                method = method,
-                index = callIndex,
-                defaultValue = false,
-                registerRange = settingRegister..settingRegister + 1,
-            )
-        method.insertHook(index = read.nextIndex, relocateBranchTargets = false) {
-            // Skip the divider call (the original instruction) when the setting is enabled.
-            ifNez(read.register, Target.AfterOriginal(1))
-        }
-    }
 }
 
 @Suppress("unused")

@@ -2577,9 +2577,10 @@ private fun Method.resolveDarkDefaultColorSite(storingConstructor: Method): XdsD
 /**
  * The static initializer does not always call the constructor that stores the first color. 12.34
  * adds a default-mask overload that forwards into the storing constructor, and the dark scheme
- * construction calls the overload. 12.52 also allows R8 to drop the leading `J` parameter on the
- * delegating overload and inline the dark background constant under `(mask0 & 1) == 0`. Both count,
- * because the overload carries the default-mask bit the dark construction is recognized by.
+ * construction calls the overload. Both count, because the overload is the one that carries the
+ * default-mask bit the dark construction is recognized by. 12.52 also allows R8 to drop the leading
+ * `J` parameter on the delegating overload and inline the dark background constant under
+ * `(mask0 & 1) == 0`.
  */
 internal fun darkSchemeEntryConstructors(
     methods: Iterable<Method>,

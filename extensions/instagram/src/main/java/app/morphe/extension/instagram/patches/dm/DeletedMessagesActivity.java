@@ -53,11 +53,13 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import app.morphe.extension.instagram.constants.Constants;
-import app.morphe.extension.instagram.constants.UI;
+import app.morphe.extension.instagram.ui.InstagramUi;
 import app.morphe.extension.instagram.db.PikoMessageDb;
+import app.morphe.extension.instagram.db.PikoMessageDb.DeletedMessage;
 import app.morphe.extension.instagram.patches.download.DownloadUtils;
 import app.morphe.extension.instagram.settings.ActivityHook;
 import app.morphe.extension.instagram.settings.preference.widgets.InstagramPreferenceStyle;
+import app.morphe.extension.instagram.utils.InstaUtils;
 import app.morphe.extension.instagram.utils.MediaUrls;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
@@ -201,7 +203,7 @@ public final class DeletedMessagesActivity {
         private final Activity activity;
         private boolean resumed;
         private boolean confirming;
-        private List<String[]> messages;
+        private List<DeletedMessage> messages;
         private ListView messageList;
         private MessageAdapter adapter;
         private SimpleDateFormat timestampFormatter;
@@ -263,7 +265,7 @@ public final class DeletedMessagesActivity {
             toolbar.setBackgroundColor(InstagramPreferenceStyle.backgroundColor());
 
             ImageView back = new ImageView(activity);
-            UI.setThemedIcon(back, UI.DRAWABLE_ARROW_BACK);
+            InstagramUi.setThemedIcon(back, InstagramUi.DRAWABLE_ARROW_BACK);
             back.setOnClickListener(v -> handleBack());
             backAction = back;
 
@@ -329,7 +331,7 @@ public final class DeletedMessagesActivity {
             adapter = new MessageAdapter();
             messageList.setAdapter(adapter);
             messageList.setBackgroundColor(InstagramPreferenceStyle.backgroundColor());
-            messageList.setDivider(new ColorDrawable(UI.getThemedColour("igds_color_separator")));
+            messageList.setDivider(new ColorDrawable(InstagramUi.getThemedColor("igds_color_separator")));
             messageList.setDividerHeight(1);
             messageList.setChoiceMode(ListView.CHOICE_MODE_NONE);
             messageList.setOnItemClickListener((parent, view, position, id) -> {
@@ -338,10 +340,10 @@ public final class DeletedMessagesActivity {
                     updateSelectionUi();
                     return;
                 }
-                String[] message = messages.get(position);
-                String messageId = message[0];
-                String body = message[3];
-                String type = message[4];
+                DeletedMessage message = messages.get(position);
+                String messageId = message.messageId;
+                String body = message.content;
+                String type = message.messageType;
                 if (body != null && body.startsWith("http")) {
                     showMediaOptions(messageId, body, type);
                 } else if (type != null && !"text".equals(type)) {
@@ -371,7 +373,7 @@ public final class DeletedMessagesActivity {
             deleteAction = new Button(activity);
             deleteAction.setText(str("piko_delete"));
             deleteAction.setAllCaps(false);
-            deleteAction.setTextColor(UI.getThemedColour("igds_color_error_or_destructive"));
+            deleteAction.setTextColor(InstagramUi.getThemedColor("igds_color_error_or_destructive"));
             deleteAction.setBackgroundTintList(null);
             GradientDrawable deleteBackground = new GradientDrawable();
             deleteBackground.setColor(InstagramPreferenceStyle.pressedBackgroundColor());
@@ -510,7 +512,7 @@ public final class DeletedMessagesActivity {
             SparseBooleanArray checked = messageList.getCheckedItemPositions();
             ArrayList<String> selectedIds = new ArrayList<>();
             for (int position = 0; position < messages.size(); position++) {
-                if (checked.get(position)) selectedIds.add(messages.get(position)[0]);
+                if (checked.get(position)) selectedIds.add(messages.get(position).messageId);
             }
             if (selectedIds.isEmpty()) return;
 
@@ -559,7 +561,7 @@ public final class DeletedMessagesActivity {
                                 String fileName = "piko_" + messageId + guessExtension(url, type);
                                 DownloadUtils.downloadMediaUrl(activity, url, Constants.DEFAULT_DM_FOLDER, fileName);
                             } else if (which == 2) {
-                                Utils.setClipboard(MediaUrls.forViewing(url));
+                                InstaUtils.setClipboard(MediaUrls.forViewing(url));
                                 Utils.showToastShort(str("piko_copied_media_link"));
                             } else {
                                 Uri uri = Uri.parse(url);
@@ -693,12 +695,12 @@ public final class DeletedMessagesActivity {
                     metaView    = row.findViewWithTag("m");
                 }
 
-                String[] msg = messages.get(position);
-                String sender    = msg[2];
-                String content   = msg[3];
-                String type      = msg[4];
-                long   timestamp = 0;
-                try { timestamp = Long.parseLong(msg[5]); } catch (Exception ignored) {}
+                DeletedMessage message = messages.get(position);
+                String sender = message.senderUsername;
+                String content = message.content;
+                String type = message.messageType;
+                long timestamp = 0;
+                try { timestamp = Long.parseLong(message.timestamp); } catch (Exception ignored) {}
 
                 final String who;
                 if (sender != null && !sender.isEmpty()) {

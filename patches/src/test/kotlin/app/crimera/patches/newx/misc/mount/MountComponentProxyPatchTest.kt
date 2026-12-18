@@ -1,6 +1,6 @@
 package app.crimera.patches.newx.misc.mount
 
-import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.removeInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.util.getReference
@@ -227,7 +227,7 @@ class MountComponentProxyPatchTest {
                     implementation.methodImplementation,
                 ),
             )
-        method.addInstructionsWithLabels(
+        method.addInstructions(
             0,
             """
                 invoke-super {v2, v3, v4, v5}, Landroid/app/AppComponentFactory;->${callback.name}(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)${callback.returnType}
@@ -255,7 +255,7 @@ class MountComponentProxyPatchTest {
                     implementation.methodImplementation,
                 ),
             )
-        method.addInstructionsWithLabels(
+        method.addInstructions(
             0,
             """
                 invoke-super {p0, p1, p2, p3}, Landroid/app/AppComponentFactory;->${callback.name}(Ljava/lang/ClassLoader;Ljava/lang/String;Landroid/content/Intent;)${callback.returnType}

@@ -7,10 +7,12 @@ import app.crimera.patches.common.requireExactlyOne
 import app.crimera.patches.newx.misc.extension.newXExtensionPatch
 import app.crimera.patches.newx.utils.Constants.EXTENSION_PACKAGE
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
-import app.morphe.patcher.patch.BytecodePatchContext
 import app.morphe.patcher.patch.PatchException
-import app.morphe.patcher.patch.bytecodePatch
-import app.morphe.patcher.patch.resourcePatch
+import app.morphe.patcher.patch.classDefByOrNull
+import app.morphe.patcher.patch.classDefForEach
+import app.morphe.patcher.patch.mutableClassDefBy
+import app.morphe.patcher.patch.patch
+import app.morphe.patcher.patch.resourceXml
 import app.morphe.patcher.util.getReference
 import app.morphe.patcher.util.p0Register
 import app.morphe.patcher.util.proxy.mutableTypes.MutableClass
@@ -25,7 +27,6 @@ import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
-import org.w3c.dom.Element
 
 private const val MOUNT_PROXY_DESCRIPTOR = "$EXTENSION_PACKAGE/mount/MountComponentProxy;"
 private const val EXTENSION_ROOT = "Lapp/morphe/extension/"
@@ -122,20 +123,20 @@ internal fun MutableClass.addFactoryCallbackOverride(
 private var appComponentFactoryDescriptor: String? = null
 
 private val mountComponentProxyResourcePatch =
-    resourcePatch {
+    patch {
         execute {
-            document("AndroidManifest.xml").use { document ->
-                val manifest = document.documentElement
+            resourceXml("AndroidManifest.xml").use { document ->
+                val manifest = document.root
                 val application =
-                    manifest.getElementsByTagName("application").item(0) as? Element
+                    manifest.elements("application").firstOrNull()
                         ?: throw PatchException("Mount proxy could not find the manifest application element")
-                val factory = application.getAttribute("android:appComponentFactory").trim()
+                val factory = application.attribute("android:appComponentFactory").orEmpty().trim()
                 appComponentFactoryDescriptor =
                     if (factory.isEmpty()) {
                         null
                     } else {
                         val className =
-                            if (factory.startsWith(".")) manifest.getAttribute("package") + factory else factory
+                            if (factory.startsWith(".")) manifest.attribute("package").orEmpty() + factory else factory
                         "L${className.replace('.', '/')};"
                     }
             }
@@ -143,7 +144,7 @@ private val mountComponentProxyResourcePatch =
     }
 
 internal val newXMountComponentProxyPatch =
-    bytecodePatch(
+    patch(
         description = "Lets extension activities and receivers run when the patched app is root mounted.",
     ) {
         dependsOn(newXExtensionPatch, mountComponentProxyResourcePatch)
@@ -154,7 +155,6 @@ internal val newXMountComponentProxyPatch =
         }
     }
 
-context(context: BytecodePatchContext)
 private fun hookAppComponentFactory() {
     val factory =
         appComponentFactoryDescriptor
@@ -162,14 +162,13 @@ private fun hookAppComponentFactory() {
                 "The app declares no android:appComponentFactory, so extension activities and receivers " +
                     "cannot run on a root mount",
             )
-    if (context.classDefByOrNull(factory) == null) {
+    if (classDefByOrNull(factory) == null) {
         throw PatchException("The app's AppComponentFactory $factory is not in the app dex")
     }
 
     factoryCallbacks.forEach { callback -> hookFactoryCallback(factory, callback) }
 }
 
-context(context: BytecodePatchContext)
 private fun hookFactoryCallback(
     factory: String,
     callback: FactoryCallback,
@@ -182,7 +181,7 @@ private fun hookFactoryCallback(
         }
         chain += type
         val classDef =
-            context.classDefByOrNull(type)
+            classDefByOrNull(type)
                 ?: throw PatchException(
                     "AppComponentFactory superclass chain leaves the app dex before reaching " +
                         "$FRAMEWORK_FACTORY_DESCRIPTOR: ${chain.joinToString(" -> ")}",
@@ -202,7 +201,7 @@ private fun hookFactoryCallback(
             requireExactlyOne(
                 label = "AppComponentFactory ${callback.name} mutable declaration in $type",
                 candidates =
-                    context.mutableClassDefBy(type).methods.filter { method ->
+                    mutableClassDefBy(type).methods.filter { method ->
                         method.matches(callback.name, callback.parameters, callback.returnType)
                     },
             ).insertResolveClassNameHook(callback)
@@ -212,7 +211,7 @@ private fun hookFactoryCallback(
             ?: throw PatchException("AppComponentFactory chain ends without a superclass: ${chain.joinToString(" -> ")}")
     }
 
-    val factoryClass = context.mutableClassDefBy(factory)
+    val factoryClass = mutableClassDefBy(factory)
     val directSuperclass =
         factoryClass.superclass
             ?: throw PatchException("$factory has no superclass")
@@ -234,10 +233,9 @@ private data class IntentConstruction(
     val contextRegister: Int,
 )
 
-context(context: BytecodePatchContext)
 private fun routeExtensionIntents() {
     val owners = mutableListOf<String>()
-    context.classDefForEach { classDef ->
+    classDefForEach { classDef ->
         if (!classDef.type.startsWith(EXTENSION_ROOT) || classDef.type == MOUNT_PROXY_DESCRIPTOR) {
             return@classDefForEach
         }
@@ -252,7 +250,7 @@ private fun routeExtensionIntents() {
 
     var routed = 0
     owners.forEach { owner ->
-        context.mutableClassDefBy(owner).methods.forEach { method ->
+        mutableClassDefBy(owner).methods.forEach { method ->
             val constructions = method.intentConstructions()
             constructions.sortedByDescending(IntentConstruction::index).forEach { construction ->
                 method.insertHook(

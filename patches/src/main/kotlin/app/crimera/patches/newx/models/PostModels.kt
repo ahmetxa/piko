@@ -471,8 +471,8 @@ private fun resolveInlineActionBarModels(
                     methodCall(smali = "Ljava/util/ArrayList;->add(Ljava/lang/Object;)Z"),
                 ),
                 custom = { method, _ ->
-                    val params = method.parameterTypes.map(CharSequence::toString)
-                    (params == listOf(COMPOSER_DESCRIPTOR) || params == listOf(COMPOSER_DESCRIPTOR, "I")) &&
+                    method.parameterTypes.firstOrNull()?.toString() == COMPOSER_DESCRIPTOR &&
+                        method.parameterTypes.drop(1).all { it.toString() == "I" } &&
                         method.hasInlineActionCollectionResultFlow(
                             definingClass = canonicalPostInterfaceDescriptor,
                             collectionType = canonicalPostInlineActionEntryField.type,
@@ -491,8 +491,8 @@ private fun resolveInlineActionBarModels(
                     methodCall(smali = "Ljava/util/ArrayList;->add(Ljava/lang/Object;)Z"),
                 ),
                 custom = { method, _ ->
-                    val params = method.parameterTypes.map(CharSequence::toString)
-                    (params == listOf(COMPOSER_DESCRIPTOR) || params == listOf(COMPOSER_DESCRIPTOR, "I")) &&
+                    method.parameterTypes.firstOrNull()?.toString() == COMPOSER_DESCRIPTOR &&
+                        method.parameterTypes.drop(1).all { it.toString() == "I" } &&
                         method.hasInlineActionResultFlow(
                             definingClass = anchors.contextualPostDescriptor,
                             returnType = inlineActionModels.inlineActionEntryDescriptor,
@@ -720,6 +720,7 @@ internal fun Method.hasInlineActionCollectionResultFlow(
         val instruction = methodInstructions[index]
         val reference = instruction.getReference<MethodReference>()
         val arguments = instruction.registersUsed
+
         if (
             reference != null &&
             reference.definingClass == ARRAY_LIST_DESCRIPTOR &&

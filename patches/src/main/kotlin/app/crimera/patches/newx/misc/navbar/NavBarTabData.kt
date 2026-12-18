@@ -1,6 +1,7 @@
 package app.crimera.patches.newx.misc.navbar
 
 import app.morphe.patcher.patch.classDefByOrNull
+import app.morphe.patcher.patch.classDefForEach
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.Match
 import app.morphe.patcher.anyInstruction
@@ -382,69 +383,93 @@ private fun List<String>.isNavBarItemContentConstructor(tabData: NewXNavBarTabDa
 private val MERGED_LAMBDA_CONSTRUCTOR_PARAMETERS =
     listOf("Z", "Ljava/lang/Object;", "Ljava/lang/Object;", "I")
 
+internal data class NavBarRendererCallRegisters(
+    val iconType: String,
+    val iconRegister: Int,
+    val labelRegister: Int,
+    val tabDataValueRegister: Int,
+)
+
+internal fun MethodReference.isNavBarItemRenderer(tabDataValueType: String): Boolean {
+    if (returnType != "V") return false
+    val params = parameterTypes.map(CharSequence::toString)
+    return params.count { it.startsWith(ICONS_DESCRIPTOR_PREFIX) } == 1 &&
+        params.count { it == STRING_DESCRIPTOR } == 1 &&
+        params.count { it == tabDataValueType } == 1 &&
+        params.count { it == COMPOSER_DESCRIPTOR } == 1 &&
+        params.any { it == "I" }
+}
+
+internal fun resolveNavBarRendererCallRegisters(
+    renderer: MethodReference,
+    call: Instruction,
+    tabDataValueType: String,
+): NavBarRendererCallRegisters {
+    if (call !is Instruction35c && call !is Instruction3rc) {
+        throw PatchException("NewX navigation bar item renderer call is not a static invoke: $call")
+    }
+    val params = renderer.parameterTypes.map(CharSequence::toString)
+    val registerOffsets = params.runningFold(0) { acc, type -> acc + if (type == "J" || type == "D") 2 else 1 }
+    val regs = call.registersUsed
+    if (regs.size != registerOffsets.last()) {
+        throw PatchException(
+            "NewX navigation bar item renderer call register count ${regs.size} != ${registerOffsets.last()} for $renderer",
+        )
+    }
+    val iconIndex =
+        requireExactlyOne(
+            "NewX navigation bar renderer icon parameter",
+            params.indices.filter { params[it].startsWith(ICONS_DESCRIPTOR_PREFIX) },
+        )
+    val labelIndex =
+        requireExactlyOne(
+            "NewX navigation bar renderer label parameter",
+            params.indices.filter { params[it] == STRING_DESCRIPTOR },
+        )
+    val tabDataIndex =
+        requireExactlyOne(
+            "NewX navigation bar renderer tabData parameter",
+            params.indices.filter { params[it] == tabDataValueType },
+        )
+    return NavBarRendererCallRegisters(
+        iconType = params[iconIndex],
+        iconRegister = regs[registerOffsets[iconIndex]],
+        labelRegister = regs[registerOffsets[labelIndex]],
+        tabDataValueRegister = regs[registerOffsets[tabDataIndex]],
+    )
+}
+
 internal fun resolveNavBarItemContent(tabData: NewXNavBarTabData): NavBarItemContentTarget {
-    // The content class calls the item renderer, so both are found from the renderer calls.
+    // Discover the item renderer by semantic parameter contract, then locate its callers.
+    val rendererCandidates = mutableListOf<MethodReference>()
+    classDefForEach { classDef ->
+        classDef.methods.forEach { method ->
+            if (method.implementation != null && method.isNavBarItemRenderer(tabData.tabDataValueType)) {
+                rendererCandidates +=
+                    ImmutableMethodReference(
+                        classDef.type,
+                        method.name,
+                        method.parameterTypes.map(CharSequence::toString),
+                        method.returnType,
+                    )
+            }
+        }
+    }
+    val renderer =
+        requireExactlyOne("NewX navigation bar item renderer", rendererCandidates.distinct()) { it.toString() }
+    val rendererDescriptor = renderer.toSmaliDescriptor()
     val rendererCalls =
-        listOf(
-            listOf(
-                ICONS_DESCRIPTOR_PREFIX,
-                STRING_DESCRIPTOR,
-                tabData.tabDataValueType,
-                COMPOSER_DESCRIPTOR,
-                "I",
-            ),
-            listOf(
-                ICONS_DESCRIPTOR_PREFIX,
-                STRING_DESCRIPTOR,
-                tabData.tabDataValueType,
-                "J",
-                COMPOSER_DESCRIPTOR,
-                "I",
-            ),
-            listOf(
-                ICONS_DESCRIPTOR_PREFIX,
-                STRING_DESCRIPTOR,
-                "Z",
-                tabData.tabDataValueType,
-                "J",
-                COMPOSER_DESCRIPTOR,
-                "I",
-            ),
-        ).flatMap { parameters ->
-            Fingerprint(
-                filters = listOf(
+        Fingerprint(
+            filters =
+                listOf(
                     methodCall(
-                        parameters = parameters,
-                        returnType = "V",
+                        definingClass = renderer.definingClass,
+                        name = renderer.name,
+                        parameters = renderer.parameterTypes.map(CharSequence::toString),
+                        returnType = renderer.returnType,
                     ),
                 ),
-            ).matchAllOrNull().orEmpty()
-        }.distinctBy { match ->
-            Triple(
-                match.originalClassDef.type,
-                match.originalMethod.toString(),
-                match.instructionMatches.first().index,
-            )
-        }
-    val rendererCandidates =
-        rendererCalls.map { match ->
-            val reference = match.instructionMatches.first().getInstruction<ReferenceInstruction>()
-                .reference as MethodReference
-            ImmutableMethodReference(
-                reference.definingClass,
-                reference.name,
-                reference.parameterTypes,
-                reference.returnType,
-            )
-        }.distinct().filter { reference ->
-            classDefByOrNull(reference.definingClass)?.methods?.any { method ->
-                method.implementation != null &&
-                    method.name == reference.name &&
-                    method.parameterTypes.map(CharSequence::toString) ==
-                    reference.parameterTypes.map(CharSequence::toString) &&
-                    method.returnType == reference.returnType
-            } == true
-        }
+        ).matchAll()
     val contentClasses =
         rendererCalls.map { it.originalClassDef }.distinctBy { it.type }.filter { classDef ->
             classDef.methods.any { method ->
@@ -452,9 +477,6 @@ internal fun resolveNavBarItemContent(tabData: NewXNavBarTabData): NavBarItemCon
                     method.parameterTypes.map(CharSequence::toString).isNavBarItemContentConstructor(tabData)
             }
         }.map { it.type }
-    val renderer =
-        requireExactlyOne("NewX navigation bar item renderer", rendererCandidates) { it.toString() }
-    val rendererDescriptor = renderer.toSmaliDescriptor()
 
     val directCallers = rendererCalls.filter { match ->
         val method = match.originalMethod
@@ -540,33 +562,22 @@ internal fun resolveNavBarItemContent(tabData: NewXNavBarTabData): NavBarItemCon
         }
     val rendererCallIndex =
         requireExactlyOne("NewX navigation bar item renderer call", rendererCallIndices) { it.toString() }
-    val rendererCall = consumerMethod.instructions.getOrNull(rendererCallIndex)
-    val callRegisters = when (rendererCall) {
-        is Instruction35c, is Instruction3rc -> rendererCall.registersUsed
-        else -> throw PatchException("NewX navigation bar item renderer call is not an invoke: $rendererCall")
-    }
-    val iconSlot = renderer.parameterSlotIndex("icon") { it.startsWith(ICONS_DESCRIPTOR_PREFIX) }
-    val labelSlot = renderer.parameterSlotIndex("label") { it == STRING_DESCRIPTOR }
-    val tabDataValueSlot = renderer.parameterSlotIndex("tabData") { it == tabData.tabDataValueType }
-    val maxSlot = maxOf(iconSlot, labelSlot, tabDataValueSlot)
-    if (callRegisters.size <= maxSlot) {
-        throw PatchException("NewX navigation bar item renderer call passes ${callRegisters.size} registers, expected > $maxSlot")
-    }
-    val iconRegister = callRegisters[iconSlot]
-    val labelRegister = callRegisters[labelSlot]
-    val tabDataValueRegister = callRegisters[tabDataValueSlot]
+    val rendererCall =
+        consumerMethod.instructions.getOrNull(rendererCallIndex)
+            ?: throw PatchException("NewX navigation bar item renderer call is missing at $rendererCallIndex")
+    val slots = resolveNavBarRendererCallRegisters(renderer, rendererCall, tabData.tabDataValueType)
 
     return NavBarItemContentTarget(
         method = consumerMethod,
         navigationField = navigationField,
-        iconType = renderer.parameterTypes.first().toString(),
+        iconType = slots.iconType,
         tabDataValueType = tabData.tabDataValueType,
         rendererCallIndex = rendererCallIndex,
-        iconRegister = iconRegister,
-        labelRegister = labelRegister,
-        tabDataValueRegister = tabDataValueRegister,
+        iconRegister = slots.iconRegister,
+        labelRegister = slots.labelRegister,
+        tabDataValueRegister = slots.tabDataValueRegister,
         navigationRegister = originalRegisterCount,
-        tabIconFields = consumerMethod.resolveNavigationTabIcons(tabData.navigationType, iconRegister),
+        tabIconFields = consumerMethod.resolveNavigationTabIcons(tabData.navigationType, slots.iconRegister),
     )
 }
 
@@ -581,18 +592,7 @@ private fun MutableMethod.resolveDirectNavBarContent(
         code.indices.filter { code[it].referencesMethod(renderer.toSmaliDescriptor()) },
     )
     val call = code[rendererIndex]
-    // A 35c and a range invoke carry the same argument list; registersUsed normalises both forms.
-    if (call !is Instruction35c && call !is Instruction3rc) {
-        throw PatchException("NewX direct navigation bar renderer is not an invoke: $call")
-    }
-    val callRegisters = call.registersUsed
-    val iconSlot = renderer.parameterSlotIndex("icon") { it.startsWith(ICONS_DESCRIPTOR_PREFIX) }
-    val labelSlot = renderer.parameterSlotIndex("label") { it == STRING_DESCRIPTOR }
-    val tabDataValueSlot = renderer.parameterSlotIndex("tabData") { it == tabData.tabDataValueType }
-    val maxSlot = maxOf(iconSlot, labelSlot, tabDataValueSlot)
-    if (callRegisters.size <= maxSlot) {
-        throw PatchException("NewX direct navigation bar renderer passes ${callRegisters.size} registers, expected > $maxSlot")
-    }
+    val slots = resolveNavBarRendererCallRegisters(renderer, call, tabData.tabDataValueType)
     val parameterDescriptors = parameterTypes.map(CharSequence::toString)
     val parameterRegisters = parameterDescriptors
         .runningFold(p0Register) { register, type -> register + if (type == "J" || type == "D") 2 else 1 }
@@ -601,7 +601,7 @@ private fun MutableMethod.resolveDirectNavBarContent(
         throw PatchException("NewX direct navigation tab is no longer live at its renderer in $this")
     }
 
-    val iconType = renderer.parameterTypes.first().toString()
+    val iconType = slots.iconType
     val iconCalls = code.withIndex().mapNotNull { (index, instruction) ->
         if (index + 1 >= rendererIndex ||
             instruction.opcode !in setOf(Opcode.INVOKE_STATIC, Opcode.INVOKE_STATIC_RANGE)
@@ -615,7 +615,7 @@ private fun MutableMethod.resolveDirectNavBarContent(
         (index to reference).takeIf {
             result.opcode == Opcode.MOVE_RESULT_OBJECT &&
                 provesParameterValue(index, tabArgument, navigationRegister) &&
-                provesValueFromInstructionOnSourcePaths(index + 1, result.registerA, rendererIndex, callRegisters[iconSlot])
+                provesValueFromInstructionOnSourcePaths(index + 1, result.registerA, rendererIndex, slots.iconRegister)
         }
     }.toMap()
     if (iconCalls.size != 2) {
@@ -648,24 +648,12 @@ private fun MutableMethod.resolveDirectNavBarContent(
         iconType = iconType,
         tabDataValueType = tabData.tabDataValueType,
         rendererCallIndex = rendererIndex,
-        iconRegister = callRegisters[iconSlot],
-        labelRegister = callRegisters[labelSlot],
-        tabDataValueRegister = callRegisters[tabDataValueSlot],
+        iconRegister = slots.iconRegister,
+        labelRegister = slots.labelRegister,
+        tabDataValueRegister = slots.tabDataValueRegister,
         navigationRegister = navigationRegister,
         tabIconFields = iconMapper.resolveReturnedTabIcons(tabData.navigationType, iconType),
     )
-}
-
-private fun MethodReference.parameterSlotIndex(
-    label: String,
-    predicate: (String) -> Boolean,
-): Int {
-    val parameters = parameterTypes.map(CharSequence::toString)
-    val paramIndex = requireExactlyOne(
-        "NewX navigation bar renderer $label parameter in $this",
-        parameters.indices.filter { predicate(parameters[it]) },
-    )
-    return parameters.take(paramIndex).sumOf { type -> if (type == "J" || type == "D") 2 else 1 }
 }
 
 private fun MutableMethod.resolveReturnedTabIcons(navigationType: String, iconType: String): Map<String, FieldReference> {

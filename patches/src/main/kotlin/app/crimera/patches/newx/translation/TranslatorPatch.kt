@@ -586,26 +586,19 @@ private fun resolveTranslationPath(): ResolvedTranslationPath {
             returnType = OBJECT_DESCRIPTOR,
             filters = listOf(string("POST"), methodCall(smali = requestConstructor.toString())),
         ).scopedMatchAllOrNull().orEmpty()
-    val fetchMatches =
-        if (directFetchMatches.isNotEmpty()) {
-            directFetchMatches
-        } else {
-            val repoHelpers =
-                Fingerprint(
-                    definingClass = "Lcom/x/",
-                    filters = listOf(string("POST"), methodCall(smali = requestConstructor.toString())),
-                ).scopedMatchAllOrNull().orEmpty()
-            val repoHelper =
-                requireExactlyOne(
-                    "NewX Grok post translation repository helper",
-                    repoHelpers,
-                ).originalMethod
+    val delegatedFetchMatches =
+        Fingerprint(
+            definingClass = "Lcom/x/repositories/",
+            filters = listOf(string("POST"), methodCall(smali = requestConstructor.toString())),
+        ).scopedMatchAllOrNull().orEmpty().flatMap { repoMatch ->
             Fingerprint(
                 definingClass = GROK_PACKAGE,
                 returnType = OBJECT_DESCRIPTOR,
-                filters = listOf(methodCall(smali = repoHelper.toString())),
+                filters = listOf(methodCall(smali = repoMatch.originalMethod.toString())),
             ).scopedMatchAllOrNull().orEmpty()
         }
+    val fetchMatches =
+        (directFetchMatches + delegatedFetchMatches).distinctBy { it.originalMethod.toString() }
     val fetchMethod = requireExactlyOne("NewX post-specific Grok translation request handler", fetchMatches).method
     val isStatic = AccessFlags.STATIC.isSet(fetchMethod.accessFlags)
     val presenterDescriptor =

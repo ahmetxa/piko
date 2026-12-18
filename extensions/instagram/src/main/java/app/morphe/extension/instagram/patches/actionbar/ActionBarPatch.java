@@ -15,7 +15,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.Switch;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -29,8 +33,8 @@ import app.morphe.extension.instagram.patches.dm.JumpToOldestMessage;
 import app.morphe.extension.instagram.patches.navigation.NavigationBarPatch;
 import app.morphe.extension.instagram.settings.Settings;
 import app.morphe.extension.instagram.settings.SettingsStatus;
-import app.morphe.extension.instagram.constants.UI;
-import app.morphe.extension.instagram.entity.ProfileInfo;
+import app.morphe.extension.instagram.settings.SettingsEntryPoints;
+import app.morphe.extension.instagram.ui.InstagramUi;
 import app.morphe.extension.instagram.patches.userprofile.ProfileMoreOption;
 import app.morphe.extension.instagram.entity.UserData;
 import app.morphe.extension.instagram.constants.Constants;
@@ -46,8 +50,25 @@ import com.instagram.common.session.UserSession;
 public class ActionBarPatch {
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final Object FEED_SWITCHER_BUTTONS = new Object();
     private static final Set<ImageView> GHOST_MODE_ICONS =
             Collections.newSetFromMap(new WeakHashMap<>());
+    private static final View.AccessibilityDelegate GHOST_MODE_SWITCH = new View.AccessibilityDelegate() {
+        @Override
+        public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(host, info);
+            info.setClassName(Switch.class.getName());
+            info.setCheckable(true);
+            info.setChecked(Pref.getTurnOnAllGhostModes());
+        }
+
+        @Override
+        public void onInitializeAccessibilityEvent(View host, AccessibilityEvent event) {
+            super.onInitializeAccessibilityEvent(host, event);
+            event.setClassName(Switch.class.getName());
+            event.setChecked(Pref.getTurnOnAllGhostModes());
+        }
+    };
     private static final SharedPreferences.OnSharedPreferenceChangeListener GHOST_MODE_LISTENER =
             (sharedPreferences, key) -> {
                 if (!Settings.TURN_ON_ALL_GHOST_MODES.key.equals(key)) {
@@ -94,10 +115,11 @@ public class ActionBarPatch {
                 currentIcons = new ArrayList<>(GHOST_MODE_ICONS);
             }
 
-            String icon = enabled ? UI.DRAWABLE_EYE_STROKE_ICON : UI.DRAWABLE_EYE_ICON;
+            String icon = enabled ? InstagramUi.DRAWABLE_EYE_STROKE_ICON : InstagramUi.DRAWABLE_EYE_ICON;
             for (ImageView imageView : currentIcons) {
                 try {
-                    UI.setThemedIcon(imageView, icon);
+                    InstagramUi.setThemedIcon(imageView, icon);
+                    imageView.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
                 } catch (RuntimeException exception) {
                     Logger.printException(
                             () -> "Failed updating ghost mode icon: ",
@@ -108,15 +130,17 @@ public class ActionBarPatch {
         });
     }
 
-    private static void ghostModeToggle(ViewGroup viewGroup) throws Exception {
-        if(SettingsStatus.ghostSection()){
+    private static void ghostModeToggle(ViewGroup viewGroup) {
+        if(SettingsStatus.hasGhostModeFeatures()){
             boolean ghostModeToggle = Pref.getTurnOnAllGhostModes();
 
-            String iconStr = ghostModeToggle ? UI.DRAWABLE_EYE_STROKE_ICON:UI.DRAWABLE_EYE_ICON;
-            ImageView imageView = UI.addImageViewToViewGroup(viewGroup, iconStr, null);
+            String iconStr = ghostModeToggle ? InstagramUi.DRAWABLE_EYE_STROKE_ICON:InstagramUi.DRAWABLE_EYE_ICON;
+            ImageView imageView = InstagramUi.addImageViewToViewGroup(viewGroup, iconStr, null);
             if (imageView == null) {
                 return;
             }
+            imageView.setContentDescription(str("piko_turn_on_all_ghost_modes"));
+            imageView.setAccessibilityDelegate(GHOST_MODE_SWITCH);
             synchronized (GHOST_MODE_ICONS) {
                 GHOST_MODE_ICONS.add(imageView);
             }
@@ -133,8 +157,7 @@ public class ActionBarPatch {
                             updateGhostModeIcons(ghostModeToggle);
                         }
 
-                        String toastStr = ghostModeToggle ? str("piko_ghost_modes_on") : str("piko_ghost_modes_default");
-                        Utils.showToastShort(toastStr);
+                        Utils.showToastShort(str(ghostModeToggle ? "piko_ghost_modes_on" : "piko_ghost_modes_default"));
                     } catch (Exception ex) {
                         Logger.printException(() -> "ghost icon click failed: ", ex);
                     }
@@ -150,16 +173,7 @@ public class ActionBarPatch {
                 return;
             }
 
-            Set<String> pref = Pref.mainFeedActionBarButtons();
-
-            if(pref.contains(Constants.AB_GHOST_MODE_ICON)) {
-                ghostModeToggle(viewGroup);
-            }
-
-            if(pref.contains(Constants.AB_SETTINGS_ICON)) {
-                UI.pikoSettingsGear(viewGroup);
-            }
-
+            addHomeButtons(viewGroup, Pref.mainFeedActionBarButtons());
             HomeActionBarLayout.observe(
                     viewGroup,
                     NavigationBarPatch::effectiveNotificationsVisibility
@@ -169,6 +183,39 @@ public class ActionBarPatch {
             Logger.printException(() -> "mainFeedActionBarButton failure", e);
             PikoUtils.logger(e);
         }
+    }
+
+    private static void addHomeButtons(ViewGroup host, Set<String> buttons) {
+        if (buttons.contains(Constants.AB_GHOST_MODE_ICON)) ghostModeToggle(host);
+        if (buttons.contains(Constants.AB_SETTINGS_ICON)) SettingsEntryPoints.addSettingsGear(host);
+    }
+
+    public static void feedSwitcherActionBarButtons(View tabs, int rightButtonsId) {
+        if (!(tabs.getParent() instanceof ViewGroup)) return;
+        ViewGroup title = (ViewGroup) tabs.getParent();
+        if (!(title.getParent() instanceof ViewGroup)) return;
+        ViewGroup bar = (ViewGroup) title.getParent();
+        View previous = bar.findViewWithTag(FEED_SWITCHER_BUTTONS);
+        if (previous != null) ((ViewGroup) previous.getParent()).removeView(previous);
+
+        Set<String> buttons = Pref.mainFeedActionBarButtons();
+        if (!buttons.contains(Constants.AB_SETTINGS_ICON)
+                && !(buttons.contains(Constants.AB_GHOST_MODE_ICON) && SettingsStatus.hasGhostModeFeatures())) return;
+        LinearLayout actions = new LinearLayout(bar.getContext());
+        actions.setTag(FEED_SWITCHER_BUTTONS);
+
+        View right = bar.findViewById(rightButtonsId);
+        if (right instanceof ViewGroup && right.getVisibility() == View.VISIBLE
+                && right.getParent() instanceof View && ((View) right.getParent()).getVisibility() == View.VISIBLE) {
+            ((ViewGroup) right).addView(actions, 0);
+        } else {
+            // Instagram's inline header keeps one fixed child between the title and the right actions.
+            int index = Math.min(bar.indexOfChild(title) + 2, bar.getChildCount());
+            bar.addView(actions, index);
+        }
+        addHomeButtons(actions, buttons);
+        // The shared icon helper inserts before the last child. This host has no trailing native button.
+        if (actions.getChildCount() == 2) actions.bringChildToFront(actions.getChildAt(0));
     }
 
     public static String filterHomeAction(String action) {
@@ -196,7 +243,7 @@ public class ActionBarPatch {
             Boolean isSelfProfile = userData.getUserId().equals(userSession.getUserId());
 
             if(pref.contains(Constants.AB_SETTINGS_ICON) && isSelfProfile) {
-                UI.pikoSettingsGear(viewGroup);
+                SettingsEntryPoints.addSettingsGear(viewGroup);
             }
 
             if(pref.contains(Constants.AB_GHOST_MODE_ICON) && isSelfProfile) {
@@ -204,7 +251,7 @@ public class ActionBarPatch {
             }
 
             if(pref.contains(Constants.AB_PROFILE_INFO_ICON)) {
-                UI.addImageViewToViewGroup(viewGroup, UI.DRAWABLE_INFO_ICON, () ->
+                InstagramUi.addImageViewToViewGroup(viewGroup, InstagramUi.DRAWABLE_INFO_ICON, () ->
                         ProfileMoreOption.moreOptionsDailogueBox(activity, userData, () -> userData.refreshProfilePictureUrl(userSession)));
             }
 
@@ -224,7 +271,7 @@ public class ActionBarPatch {
             Set<String> pref = Pref.chatActionBarButtons();
 
             if(pref.contains(Constants.AB_SETTINGS_ICON)) {
-                UI.pikoSettingsGear(viewGroup);
+                SettingsEntryPoints.addSettingsGear(viewGroup);
             }
 
             if(pref.contains(Constants.AB_GHOST_MODE_ICON)) {
@@ -249,7 +296,7 @@ public class ActionBarPatch {
             Set<String> pref = Pref.inboxActionBarButtons();
 
             if(pref.contains(Constants.AB_SETTINGS_ICON)) {
-                UI.pikoSettingsGear(viewGroup);
+                SettingsEntryPoints.addSettingsGear(viewGroup);
             }
 
             if(pref.contains(Constants.AB_GHOST_MODE_ICON)) {

@@ -8,7 +8,7 @@ package app.crimera.patches.instagram.misc.comment
 
 import app.crimera.patches.instagram.entity.decoder.COMMENT_BUTTON_CLASS
 import app.morphe.patcher.Fingerprint
-import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.util.registersUsed
@@ -31,10 +31,10 @@ fun addButtonAttribute(
     button2CheckFingerprint: Fingerprint,
     buttonInstanceFingerprint: Fingerprint,
     stringIdMethod: String? = null,
-): String {
+) {
     // Previously added buttons changed the method.
     CommentActionButtonFingerprint.clearMatch()
-    return CommentActionButtonFingerprint.method.run {
+    CommentActionButtonFingerprint.method.run {
         val matches = CommentActionButtonFingerprint.instructionMatches
         val existingButtonIndex = matches[0].index
         val existingButtonClass = matches[0].fieldReference.definingClass
@@ -78,7 +78,7 @@ fun addButtonAttribute(
             ),
         )
 
-        addInstructionsWithLabels(
+        addInstructions(
             existingButtonIndex + 1,
             """
             sget-object v$ourButtonRegister, ${button2CheckFingerprint.classDef.fields.first()}
@@ -108,7 +108,6 @@ fun addButtonAttribute(
 
         // Dynamically inject super class to  our extension class
         buttonInstanceFingerprint.classDef.setSuperClass(bundleClass)
-        stringInitClass.toString()
     }
 }
 

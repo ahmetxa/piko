@@ -4,6 +4,7 @@ import app.crimera.patches.settings.insertSettingsStartupHook
 import app.crimera.patches.settings.prepareSettingsRegistryLoad
 import app.crimera.patches.newx.misc.extension.newXExtensionPatch
 import app.crimera.patches.newx.misc.extension.newXInitHook
+import app.crimera.patches.newx.misc.mount.newXMountComponentProxyPatch
 import app.crimera.patches.newx.utils.Constants.SETTINGS_HOST_DESCRIPTOR
 import app.crimera.patches.common.requireExactlyOne
 import app.crimera.patches.common.scopedMatchAll
@@ -25,6 +26,7 @@ internal val newXSettingsPatch =
             newXExtensionPatch,
             newXSettingsResourcePatch,
             addResourcesPatch,
+            newXMountComponentProxyPatch,
         )
 
         execute {

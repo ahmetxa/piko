@@ -19,7 +19,9 @@ import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction
+import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.SwitchPayload
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
@@ -569,7 +571,7 @@ private fun Method.hasInlineActionResultFlow(
  * a copy/factory method, and adds the resulting entry to an ArrayList. Keep this separate from
  * the direct-entry path above because the collection descriptor is not the model descriptor.
  */
-private fun Method.hasInlineActionCollectionResultFlow(
+internal fun Method.hasInlineActionCollectionResultFlow(
     definingClass: String,
     collectionType: String,
     elementType: String,
@@ -659,8 +661,60 @@ private fun Method.hasInlineActionCollectionResultFlow(
     if (elementCastIndices.size != 1) return false
 
     val (elementCastIndex, elementRegister) = elementCastIndices.single()
-    val valueRegisters = linkedSetOf(elementRegister)
-    val pendingEntryResults = mutableMapOf<Int, Int>()
+    val successors = instructionSuccessors(methodInstructions)
+    val liveIn = Array<MutableSet<Int>>(methodInstructions.size) { linkedSetOf() }
+    val liveOut = Array<MutableSet<Int>>(methodInstructions.size) { linkedSetOf() }
+    val worklist = ArrayDeque<Int>()
+    val queued = BooleanArray(methodInstructions.size)
+    fun enqueue(index: Int) {
+        if (index in methodInstructions.indices && !queued[index]) {
+            queued[index] = true
+            worklist.addLast(index)
+        }
+    }
+
+    liveIn[elementCastIndex] += elementRegister
+    enqueue(elementCastIndex)
+
+    while (worklist.isNotEmpty()) {
+        val index = worklist.removeFirst()
+        queued[index] = false
+
+        val inSet = liveIn[index]
+        val nextOut = linkedSetOf<Int>().apply { addAll(inSet) }
+        val instruction = methodInstructions[index]
+
+        if (index == elementCastIndex) {
+            nextOut += elementRegister
+        } else if (instruction.opcode == Opcode.MOVE_RESULT_OBJECT) {
+            val resultRegister = (instruction as? OneRegisterInstruction)?.registerA
+            if (resultRegister != null) {
+                nextOut.remove(resultRegister)
+                val previous = methodInstructions.getOrNull(index - 1)
+                val previousReference = previous?.getReference<MethodReference>()
+                if (
+                    previous != null &&
+                    previousReference != null &&
+                    previousReference.returnType == elementType &&
+                    previous.registersUsed.any { it in liveIn[index - 1] }
+                ) {
+                    nextOut += resultRegister
+                }
+            }
+        } else {
+            updateObjectAliases(instruction, nextOut)
+        }
+
+        if (nextOut != liveOut[index]) {
+            liveOut[index] = nextOut
+            for (successor in successors[index]) {
+                if (liveIn[successor].addAll(nextOut)) {
+                    enqueue(successor)
+                }
+            }
+        }
+    }
+
     val consumerIndices = mutableListOf<Int>()
     for (index in elementCastIndex + 1 until methodInstructions.size) {
         val instruction = methodInstructions[index]
@@ -669,40 +723,65 @@ private fun Method.hasInlineActionCollectionResultFlow(
 
         if (
             reference != null &&
-                reference.definingClass == ARRAY_LIST_DESCRIPTOR &&
-                reference.name == "add" &&
-                reference.parameterTypes.map(CharSequence::toString) == listOf("Ljava/lang/Object;") &&
-                reference.returnType == "Z" &&
-                arguments.size == 2 &&
-                arguments[1] in valueRegisters
+            reference.definingClass == ARRAY_LIST_DESCRIPTOR &&
+            reference.name == "add" &&
+            reference.parameterTypes.map(CharSequence::toString) == listOf("Ljava/lang/Object;") &&
+            reference.returnType == "Z" &&
+            arguments.size == 2 &&
+            arguments[1] in liveIn[index]
         ) {
             consumerIndices += index
-        }
-
-        if (
-            reference != null &&
-                reference.returnType == elementType &&
-                arguments.any { it in valueRegisters }
-        ) {
-            moveResultObjectRegister(index)?.let { resultRegister ->
-                pendingEntryResults[index + 1] = resultRegister
-            }
-        }
-
-        if (instruction.opcode == Opcode.MOVE_RESULT_OBJECT) {
-            val resultRegister = (instruction as? OneRegisterInstruction)?.registerA
-            if (resultRegister != null) {
-                valueRegisters.remove(resultRegister)
-                if (pendingEntryResults.remove(index) == resultRegister) {
-                    valueRegisters += resultRegister
-                }
-            }
-        } else {
-            updateObjectAliases(instruction, valueRegisters)
         }
     }
     return consumerIndices.size == 1
 }
+
+private fun instructionSuccessors(instructions: List<Instruction>): List<List<Int>> {
+    val addresses = IntArray(instructions.size)
+    var offset = 0
+    for (i in instructions.indices) {
+        addresses[i] = offset
+        offset += instructions[i].codeUnits
+    }
+    val indexByAddress = HashMap<Int, Int>(instructions.size * 2)
+    for (i in instructions.indices) {
+        indexByAddress[addresses[i]] = i
+    }
+    return List(instructions.size) { index ->
+        val instruction = instructions[index]
+        val opcode = instruction.opcode
+        buildList {
+            if (opcode !in NON_FALLTHROUGH_OPCODES && index + 1 < instructions.size) {
+                add(index + 1)
+            }
+            if (opcode == Opcode.PACKED_SWITCH || opcode == Opcode.SPARSE_SWITCH) {
+                val payloadOffset = (instruction as? OffsetInstruction)?.codeOffset
+                val payloadIndex = payloadOffset?.let { indexByAddress[addresses[index] + it] }
+                val payload = payloadIndex?.let { instructions.getOrNull(it) as? SwitchPayload }
+                payload?.switchElements?.forEach { element ->
+                    indexByAddress[addresses[index] + element.offset]?.let(::add)
+                }
+            } else if (instruction is OffsetInstruction) {
+                indexByAddress[addresses[index] + instruction.codeOffset]?.let(::add)
+            }
+        }
+    }
+}
+
+private val NON_FALLTHROUGH_OPCODES =
+    setOf(
+        Opcode.GOTO,
+        Opcode.GOTO_16,
+        Opcode.GOTO_32,
+        Opcode.RETURN_VOID,
+        Opcode.RETURN_VOID_NO_BARRIER,
+        Opcode.RETURN,
+        Opcode.RETURN_WIDE,
+        Opcode.RETURN_OBJECT,
+        Opcode.THROW,
+        Opcode.PACKED_SWITCH,
+        Opcode.SPARSE_SWITCH,
+    )
 
 private fun updateObjectAliases(
     instruction: Instruction,

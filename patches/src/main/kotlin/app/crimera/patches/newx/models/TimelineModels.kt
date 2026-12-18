@@ -2,7 +2,7 @@ package app.crimera.patches.newx.models
 
 import app.crimera.patches.common.ApkScoped
 import app.crimera.patches.common.requireExactlyOne
-import app.crimera.patches.common.scopedMatchAll
+import app.crimera.patches.common.scopedMatchAllOrNull
 import app.crimera.patches.common.valueReachesRegister
 import app.crimera.patches.newx.misc.extension.newXExtensionPatch
 import app.crimera.patches.newx.misc.postdetails.resolveToStringFieldFollowingLabel
@@ -35,13 +35,23 @@ private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
 private const val LIST_DESCRIPTOR = "Ljava/util/List;"
 private const val ITERABLE_DESCRIPTOR = "Ljava/lang/Iterable;"
 private const val X_PACKAGE_SCOPE = "Lcom/x/"
+private const val IMMUTABLE_COLLECTIONS_SCOPE = "Lkotlinx/collections/immutable/"
 
 private object TimelineItemsImmutableListConverterFingerprint : Fingerprint(
     definingClass = X_PACKAGE_SCOPE,
     parameters = listOf(ITERABLE_DESCRIPTOR),
     custom = { method, _ ->
         AccessFlags.STATIC.isSet(method.accessFlags) &&
-            method.returnType.startsWith("Lkotlinx/collections/immutable/")
+            method.returnType.startsWith(IMMUTABLE_COLLECTIONS_SCOPE)
+    },
+)
+
+private object TimelineItemsImmutableListLibraryConverterFingerprint : Fingerprint(
+    definingClass = IMMUTABLE_COLLECTIONS_SCOPE,
+    parameters = listOf(ITERABLE_DESCRIPTOR),
+    custom = { method, _ ->
+        AccessFlags.STATIC.isSet(method.accessFlags) &&
+            method.returnType.startsWith(IMMUTABLE_COLLECTIONS_SCOPE)
     },
 )
 
@@ -333,7 +343,11 @@ private fun resolveTimelineModels(): ResolvedNewXTimelineModels {
 
 private fun patchTimelineModelBridges(models: ResolvedNewXTimelineModels) {
     // Resolve public fields and generated getters into one stable extension-facing contract.
-    val immutableListMatches = TimelineItemsImmutableListConverterFingerprint.scopedMatchAll()
+    val immutableListMatches =
+        (
+            TimelineItemsImmutableListConverterFingerprint.scopedMatchAllOrNull().orEmpty() +
+                TimelineItemsImmutableListLibraryConverterFingerprint.scopedMatchAllOrNull().orEmpty()
+        ).distinctBy { it.originalMethod.toString() }
     val immutableListConverterCandidates = immutableListMatches.mapNotNull { match ->
         val method = match.originalMethod
         val instructions = method.implementation?.instructions?.toList() ?: return@mapNotNull null

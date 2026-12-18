@@ -57,6 +57,7 @@ private const val INSETS_DESCRIPTOR = "I"
 private const val FUNCTION1_DESCRIPTOR = "Lkotlin/jvm/functions/Function1;"
 private const val FUNCTION3_DESCRIPTOR = "Lkotlin/jvm/functions/Function3;"
 private const val TIMELINE_HEADER_KEY_ANCHOR = "timeline_header_key"
+private const val STRING_DESCRIPTOR = "Ljava/lang/String;"
 private const val ARRAY_LIST_DESCRIPTOR = "Ljava/util/ArrayList;"
 /** Resolve the content/divider implementation, not an R8-merged synthetic caller. */
 private object NewXPostDividerHelperFingerprint : Fingerprint(
@@ -157,6 +158,46 @@ private object NewXReplyFacepileDividerFingerprint : Fingerprint(
     },
 )
 
+private object NewXReplyFacepileStateFingerprint : Fingerprint(
+    definingClass = "Lcom/x/urt/",
+    name = "toString",
+    returnType = "Ljava/lang/String;",
+    parameters = emptyList(),
+    filters = listOf(string("ReplyFacepileState(users=")),
+)
+
+private object NewXReplyFacepileIndexedDividerFingerprint : Fingerprint(
+    definingClass = "Lcom/x/",
+    isStatic = true,
+    returnType = "V",
+    filters = listOf(
+        fieldAccess(opcode = Opcode.IGET_OBJECT, type = ARRAY_LIST_DESCRIPTOR),
+        methodCall(
+            definingClass = ARRAY_LIST_DESCRIPTOR,
+            name = "size",
+            parameters = emptyList(),
+            returnType = "I",
+        ),
+        methodCall(
+            definingClass = ARRAY_LIST_DESCRIPTOR,
+            name = "get",
+            parameters = listOf("I"),
+            returnType = OBJECT_DESCRIPTOR,
+        ),
+        methodCall(
+            definingClass = "Landroidx/compose/ui/draw/",
+            parameters = listOf(MODIFIER_DESCRIPTOR, FUNCTION1_DESCRIPTOR),
+            returnType = MODIFIER_DESCRIPTOR,
+        ),
+    ),
+    custom = { method, _ ->
+        method.parameterDescriptors().hasComposeShape(
+            required = listOf(MODIFIER_DESCRIPTOR, COMPOSER_DESCRIPTOR),
+            last = INSETS_DESCRIPTOR,
+        ) && method.readsOneArrayListFieldFromParameter()
+    },
+)
+
 /** The URT timeline content builder that adds timeline items and inter-module divider separators. */
 private object NewXTimelineModuleBuilderFingerprint : Fingerprint(
     definingClass = URT_UI_SCOPE,
@@ -165,14 +206,10 @@ private object NewXTimelineModuleBuilderFingerprint : Fingerprint(
     returnType = OBJECT_DESCRIPTOR,
     filters = listOf(
         string(TIMELINE_HEADER_KEY_ANCHOR),
-        // LazyListScope.item(key, contentType, content) of the header.
-        methodCall(
-            parameters = listOf(LAZY_PACKAGE, OBJECT_DESCRIPTOR, FUNCTION3_DESCRIPTOR, INSETS_DESCRIPTOR),
-            returnType = "V",
-        ),
     ),
-    custom = { _, classDef ->
-        !classDef.type.removePrefix(URT_UI_SCOPE).contains('/')
+    custom = { method, classDef ->
+        !classDef.type.removePrefix(URT_UI_SCOPE).contains('/') &&
+            method.implementation?.instructions?.any { it.isLazyListItemCall() } == true
     },
 )
 
@@ -217,39 +254,65 @@ internal fun List<Instruction>.readsArrayListFromParameter(
     }
 }
 
-private fun Method.readsOneArrayListFieldFromParameter(): Boolean {
-    val methodImplementation = implementation ?: return false
+internal fun Method.singleParameterArrayListFieldOrNull(): FieldReference? {
+    val methodImplementation = implementation ?: return null
     val instructions = methodImplementation.instructions.toList()
     val firstParameterRegister =
         methodImplementation.registerCount - numberOfParameterRegisters
-    val listFields =
-        instructions.mapIndexedNotNull { index, instruction ->
-            if (
-                !instructions.readsArrayListFromParameter(
-                    readIndex = index,
-                    firstParameterRegister = firstParameterRegister,
-                    registerCount = methodImplementation.registerCount,
-                )
-            ) {
-                return@mapIndexedNotNull null
-            }
-            instruction.getReference<FieldReference>() ?: return@mapIndexedNotNull null
-        }.distinctBy(FieldReference::toString)
-    return listFields.size == 1
+    var uniqueField: FieldReference? = null
+    for (index in instructions.indices) {
+        if (
+            !instructions.readsArrayListFromParameter(
+                readIndex = index,
+                firstParameterRegister = firstParameterRegister,
+                registerCount = methodImplementation.registerCount,
+            )
+        ) {
+            continue
+        }
+        val field = instructions[index].getReference<FieldReference>() ?: continue
+        if (uniqueField == null) {
+            uniqueField = field
+        } else if (uniqueField.toString() != field.toString()) {
+            return null
+        }
+    }
+    return uniqueField
 }
 
+private fun Method.readsOneArrayListFieldFromParameter(): Boolean =
+    singleParameterArrayListFieldOrNull() != null
 
-private fun Instruction.isLazyListItemCall(): Boolean {
-    if (opcode != Opcode.INVOKE_STATIC && opcode != Opcode.INVOKE_STATIC_RANGE) return false
-    val reference = getReference<MethodReference>() ?: return false
+
+private fun Instruction.lazyItemSlotLayout(): Pair<Int, Int>? {
+    val reference = getReference<MethodReference>() ?: return null
+    if (reference.returnType != "V") return null
     val parameters = reference.parameterTypes.map(CharSequence::toString)
-    return reference.returnType == "V" &&
-        parameters.size == 4 &&
-        parameters[0].startsWith(LAZY_PACKAGE) &&
-        parameters[1] == OBJECT_DESCRIPTOR &&
-        parameters[2] == FUNCTION3_DESCRIPTOR &&
-        parameters[3] == INSETS_DESCRIPTOR
+    return when {
+        (opcode == Opcode.INVOKE_STATIC || opcode == Opcode.INVOKE_STATIC_RANGE) &&
+            parameters.size == 4 &&
+            parameters[0].startsWith(LAZY_PACKAGE) &&
+            parameters[1] == OBJECT_DESCRIPTOR &&
+            parameters[2] == FUNCTION3_DESCRIPTOR &&
+            parameters[3] == INSETS_DESCRIPTOR -> 1 to 2
+        (opcode == Opcode.INVOKE_STATIC || opcode == Opcode.INVOKE_STATIC_RANGE) &&
+            parameters.size == 5 &&
+            parameters[0].startsWith(LAZY_PACKAGE) &&
+            parameters[1] in setOf(OBJECT_DESCRIPTOR, STRING_DESCRIPTOR) &&
+            parameters[2] == OBJECT_DESCRIPTOR &&
+            parameters[3] == FUNCTION3_DESCRIPTOR &&
+            parameters[4] == INSETS_DESCRIPTOR -> 1 to 3
+        (opcode == Opcode.INVOKE_INTERFACE ||
+            opcode == Opcode.INVOKE_INTERFACE_RANGE ||
+            opcode == Opcode.INVOKE_VIRTUAL ||
+            opcode == Opcode.INVOKE_VIRTUAL_RANGE) &&
+            reference.definingClass.startsWith(LAZY_PACKAGE) &&
+            parameters == listOf(OBJECT_DESCRIPTOR, OBJECT_DESCRIPTOR, FUNCTION3_DESCRIPTOR) -> 1 to 3
+        else -> null
+    }
 }
+
+private fun Instruction.isLazyListItemCall(): Boolean = lazyItemSlotLayout() != null
 
 private fun MethodReference.isComposeLambdaWrapperConstructor(): Boolean =
     name == "<init>" &&
@@ -270,8 +333,8 @@ private fun List<Instruction>.isZeroKeyLazyItem(
     index: Int,
     instruction: Instruction,
 ): Boolean {
-    if (!instruction.isLazyListItemCall()) return false
-    val keyRegister = instruction.registersUsed.getOrNull(1) ?: return false
+    val (keySlot, _) = instruction.lazyItemSlotLayout() ?: return false
+    val keyRegister = instruction.registersUsed.getOrNull(keySlot) ?: return false
     return resolveConstantOnCurrentPath(index, keyRegister) == 0
 }
 
@@ -345,7 +408,8 @@ internal fun List<Instruction>.timelineModuleDividerItemIndices(
 ): List<Int> =
     indices.filter { index ->
         if (!isZeroKeyLazyItem(index, this[index])) return@filter false
-        val contentRegister = this[index].registersUsed.getOrNull(2) ?: return@filter false
+        val (_, contentSlot) = this[index].lazyItemSlotLayout() ?: return@filter false
+        val contentRegister = this[index].registersUsed.getOrNull(contentSlot) ?: return@filter false
         val lambda = inlineContentLambda(contentRegister, index) ?: return@filter false
         val block =
             contentLambdaBlock(lambda.adapterType, lambda.discriminator) ?: return@filter false
@@ -494,10 +558,19 @@ private fun resolveReplyFacepileDrawCall(method: Method): ReplyFacepileDrawCall 
 private fun patchReplyFacepileDivider(
     setting: ToggleSettingDefinition,
 ) {
+    val iteratorMatches = NewXReplyFacepileDividerFingerprint.scopedMatchAllOrNull().orEmpty()
+    val facepileStateTypes =
+        NewXReplyFacepileStateFingerprint.scopedMatchAllOrNull().orEmpty()
+            .map { it.originalClassDef.type }
+            .toSet()
+    val indexedMatches =
+        NewXReplyFacepileIndexedDividerFingerprint.scopedMatchAllOrNull().orEmpty().filter { match ->
+            match.originalMethod.singleParameterArrayListFieldOrNull()?.definingClass in facepileStateTypes
+        }
     val renderer =
         requireExactlyOne(
             label = "NewX reply facepile divider renderer",
-            candidates = NewXReplyFacepileDividerFingerprint.scopedMatchAllOrNull().orEmpty(),
+            candidates = (iteratorMatches + indexedMatches).distinctBy { it.originalMethod.toString() },
         )
     val originalMethod = renderer.method
     val originalRegisterCount =
@@ -542,29 +615,36 @@ private fun Method.matchesMethodReference(reference: MethodReference): Boolean =
         reference.parameterTypes.map(CharSequence::toString)
 
 private fun Method.timelineModuleLazyHelpers(): List<Method> {
-    val instructions = implementation?.instructions ?: return emptyList()
+    val queue = ArrayDeque<Method>()
     val seen = HashSet<String>()
+    queue += this
     return buildList {
-        for (instruction in instructions) {
-            if (instruction.opcode != Opcode.INVOKE_STATIC &&
-                instruction.opcode != Opcode.INVOKE_STATIC_RANGE
-            ) {
-                continue
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            val instructions = current.implementation?.instructions ?: continue
+            for (instruction in instructions) {
+                if (instruction.opcode != Opcode.INVOKE_STATIC &&
+                    instruction.opcode != Opcode.INVOKE_STATIC_RANGE
+                ) {
+                    continue
+                }
+                val reference = instruction.getReference<MethodReference>() ?: continue
+                if (reference.definingClass.startsWith(LAZY_PACKAGE)) continue
+                val firstParameter = reference.parameterTypes.firstOrNull()?.toString() ?: continue
+                if (!firstParameter.startsWith(LAZY_PACKAGE)) continue
+                val signature =
+                    "${reference.definingClass}->${reference.name}" +
+                        "(${reference.parameterTypes.joinToString("")})${reference.returnType}"
+                if (!seen.add(signature)) continue
+                val owner = classDefByOrNull(reference.definingClass) ?: continue
+                val helper =
+                    requireAtMostOne(
+                        label = "NewX timeline module helper $reference",
+                        candidates = owner.methods.filter { it.matchesMethodReference(reference) },
+                    ) ?: continue
+                add(helper)
+                queue += helper
             }
-            val reference = instruction.getReference<MethodReference>() ?: continue
-            val firstParameter = reference.parameterTypes.firstOrNull()?.toString() ?: continue
-            if (!firstParameter.startsWith(LAZY_PACKAGE)) continue
-            val signature =
-                "${reference.definingClass}->${reference.name}" +
-                    "(${reference.parameterTypes.joinToString("")})${reference.returnType}"
-            if (!seen.add(signature)) continue
-            val owner = classDefByOrNull(reference.definingClass) ?: continue
-            val helper =
-                requireAtMostOne(
-                    label = "NewX timeline module helper $reference",
-                    candidates = owner.methods.filter { it.matchesMethodReference(reference) },
-                ) ?: continue
-            add(helper)
         }
     }
 }

@@ -9,6 +9,7 @@ package app.morphe.extension.instagram.settings.preference.screens;
 import static app.morphe.extension.instagram.utils.IgStr.str;
 
 import android.content.Context;
+import android.preference.MultiSelectListPreference;
 import android.preference.Preference;
 import android.preference.PreferenceCategory;
 import android.preference.PreferenceScreen;
@@ -36,12 +37,13 @@ public final class DistractionFreeScreen {
     }
 
     public static boolean isAvailable() {
-        return SettingsStatus.hideReelsFollowButton || SettingsStatus.disableDoubleTapLike
+        return SettingsStatus.hideFollowButton || SettingsStatus.disableDoubleTapLike
                 || SettingsStatus.hideHiddenRequests || SettingsStatus.hideNotesTray
                 || SettingsStatus.disableHighlights || SettingsStatus.disableStories
                 || SettingsStatus.disableExplore || SettingsStatus.disableComments
                 || SettingsStatus.hideStoriesTray || SettingsStatus.limitFollowingFeed
-                || SettingsStatus.hideFeedPosts || SettingsStatus.disableVideoAutoplay
+                || SettingsStatus.hideFeedPosts || SettingsStatus.disableFeedAutoRefresh
+                || SettingsStatus.disableVideoAutoplay
                 || SettingsStatus.disableDiscoverPeople || SettingsStatus.recommendedFlags
                 || SettingsStatus.hideGroupCreationOnSharesheet || SettingsStatus.hideReshareButton
                 || SettingsStatus.hideSaveButtons || SettingsStatus.hideLikes
@@ -85,6 +87,10 @@ public final class DistractionFreeScreen {
             screen.addPreference(helper.switchPreference(
                     str("piko_hide_feed_posts"), str("piko_hide_feed_posts_desc"), Settings.HIDE_FEED_POSTS));
         }
+        if (SettingsStatus.disableFeedAutoRefresh) {
+            screen.addPreference(helper.switchPreference(
+                    str("piko_disable_feed_auto_refresh"), "", Settings.DISABLE_FEED_AUTO_REFRESH));
+        }
         if (SettingsStatus.limitFollowingFeed) {
             addLockableSwitch(str("piko_limit_following_feed"),
                     str("piko_limit_following_feed_desc"), Settings.LIMIT_FOLLOWING_FEED);
@@ -110,9 +116,9 @@ public final class DistractionFreeScreen {
             addLockableSwitch(str("piko_hide_group_creation_button_on_sharesheet"),
                     "", Settings.HIDE_GROUP_CREATION_BUTTON_ON_SHARESHEET);
         }
-        if (SettingsStatus.hideReelsFollowButton) {
-            addLockableSwitch(str("piko_hide_reels_follow_button"),
-                    str("piko_hide_reels_follow_button_desc"), Settings.HIDE_REELS_FOLLOW_BUTTON);
+
+        if (SettingsStatus.hideFollowButton) {
+            addFollowButtonPreference();
         }
         if (SettingsStatus.hideLikes) {
             screen.addPreference(helper.multiSelectListPref(
@@ -147,6 +153,24 @@ public final class DistractionFreeScreen {
             addLockableSwitch(str("piko_disable_double_tap_like_message"),
                     "", Settings.DISABLE_DOUBLE_TAP_LIKE_MESSAGE);
         }
+    }
+
+    private void addFollowButtonPreference() {
+        MultiSelectListPreference picker = (MultiSelectListPreference) helper.multiSelectListPref(
+                str("piko_hide_follow_button"), "", Settings.HIDE_FOLLOW_BUTTON_SURFACES
+        );
+
+        if (FocusLock.isForced(Settings.HIDE_REELS_FOLLOW_BUTTON)) {
+            // Saving the forced value would keep the Reels follow button hidden after the lock expires.
+            picker.setEntries(new String[]{
+                    str("piko_download_buttons_feed"),
+                    str("piko_download_buttons_stories")
+            });
+            picker.setEntryValues(new String[]{"posts", "stories"});
+            picker.setSummary(str("piko_navigation_tab_reels") + " · " + str("piko_focus_lock_enforced"));
+        }
+
+        screen.addPreference(picker);
     }
 
     /** Adds a Distraction free switch, shown forced on while Focus Lock holds it. */

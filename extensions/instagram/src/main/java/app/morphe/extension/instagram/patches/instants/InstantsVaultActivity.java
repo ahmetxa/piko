@@ -31,6 +31,7 @@ import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.URLUtil;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -795,7 +796,7 @@ public final class InstantsVaultActivity {
 
         private void showOptions(SavedInstant row) {
             String url = urlOf(row);
-            if (url == null || !url.startsWith("http")) {
+            if (!URLUtil.isNetworkUrl(url)) {
                 Toast.makeText(activity, str("piko_instants_link_unavailable"), Toast.LENGTH_SHORT).show();
                 return;
             }
@@ -815,7 +816,7 @@ public final class InstantsVaultActivity {
                         InstaUtils.setClipboard(MediaUrls.forViewing(url));
                         Utils.showToastShort(str("piko_copied_media_link"));
                     } else {
-                        ActivityHook.handleUrlIntent(opensVideo, url);
+                        ActivityHook.openMediaExternally(activity, url, opensVideo);
                     }
                 } catch (Exception e) {
                     PikoUtils.logger(e);
